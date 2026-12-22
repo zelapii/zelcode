@@ -574,6 +574,22 @@ mode: TUI (default), headless (`-p`), `--list-models`, `serve`, or `update`.
 The TUI then creates the OpenTUI renderer, runs onboarding if this is a first
 run, connects MCP servers and plugins, and opens the composer.
 
+```mermaid
+flowchart TD
+  A["zelcode"] --> B{"mode?"}
+  B -->|"default"| C["TUI (OpenTUI)"]
+  B -->|"-p / --print"| D["headless one turn"]
+  B -->|"serve"| E["HTTP server /api"]
+  B -->|"update"| F["git fetch + pull --ff-only"]
+  C --> G["load zelcode.json + auth.json"]
+  G --> H["connect MCP servers"]
+  H --> I["load plugins (logo last)"]
+  I --> J["composer ready"]
+  D --> K["runTurn"]
+  J --> K
+  K --> L["save session"]
+```
+
 ### 2. One turn
 
 A submitted prompt starts `runTurn` (`src/agent/loop.ts`):
@@ -595,6 +611,29 @@ A submitted prompt starts `runTurn` (`src/agent/loop.ts`):
 7. Steps 2-6 repeat until the model answers without tool calls, the step limit
    is hit, or the turn is interrupted. Every turn ends with exactly one
    terminal state (complete, aborted, or error).
+
+```mermaid
+flowchart TD
+  U["prompt submitted"] --> AC{"auto-compact<br/>over threshold?"}
+  AC -->|"yes"| S["summarize history"]
+  AC -->|"no"| R
+  S --> R["POST /chat/completions<br/>(stream)"]
+  R --> P["parse SSE deltas"]
+  P --> M["append assistant message"]
+  M --> T{"tool calls?"}
+  T -->|"no"| DONE["turn complete"]
+  T -->|"yes"| PERM{"permission"}
+  PERM -->|"allow"| RUN["execute tools"]
+  PERM -->|"ask"| PANEL["Allow once /<br/>Always allow / Deny"]
+  PERM -->|"deny"| REJ["record refusal"]
+  PANEL -->|"approved"| RUN
+  PANEL -->|"denied"| REJ
+  RUN --> RES["append tool results"]
+  REJ --> RES
+  RES --> LIM{"steps left?"}
+  LIM -->|"yes"| R
+  LIM -->|"no"| ERR["step-limit error"]
+```
 
 ### 3. Streaming and retries
 
