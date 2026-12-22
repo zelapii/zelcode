@@ -298,6 +298,7 @@ export function allTools(): Tool[] {
 export function toolDefinitions(
   mode: string = "build",
   enabled: Record<string, boolean> = {},
+  subagents: string[] = [],
 ): ToolDefinition[] {
   return allTools()
     .filter(
@@ -305,7 +306,20 @@ export function toolDefinitions(
         enabled[tool.name] !== false &&
         (mode !== "plan" || tool.readOnly || tool.name === "task"),
     )
-    .map((tool) => tool.definition);
+    .map((tool) => (tool.name === "task" ? taskDefinition(subagents) : tool.definition));
+}
+
+function taskDefinition(subagents: string[]): ToolDefinition {
+  const base = taskTool.definition;
+  const parameters = structuredClone(base.function.parameters) as {
+    properties: Record<string, unknown>;
+  };
+  parameters.properties.subagent_type = {
+    type: "string",
+    enum: subagents,
+    description: "Which sub-agent handles it. Pick the one whose description fits the job.",
+  };
+  return { ...base, function: { ...base.function, parameters } };
 }
 
 export function permissionCategory(name: string): string {

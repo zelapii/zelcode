@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { ChatMessage, ChatRequest, ToolCall, Usage } from "../src/api/types.ts";
-import { runTurn, type AgentEvent, type ChatClient } from "../src/agent/loop.ts";
+import { runSubAgent, runTurn, type AgentEvent, type ChatClient } from "../src/agent/loop.ts";
 import type { StreamCallbacks, StreamResult } from "../src/api/client.ts";
 
 function toolCall(name: string, args: unknown): ToolCall {
@@ -223,5 +223,57 @@ describe("auto-compaction", () => {
     expect(history[1]?.content).toContain("[Summary of the earlier conversation]");
     expect(history.map((m) => m.content)).toContain("go");
     expect(history.at(-1)?.content).toBe("done");
+  });
+});
+
+describe("sub-agents", () => {
+  test("the task tool offers the configured sub-agent names", async () => {
+    const { client, requests } = scripted([reply({ content: "ok" })]);
+    await runTurn([{ role: "system", content: "s" }], "hi", {
+      client,
+      model: "m",
+      cwd: process.cwd(),
+      approver: async () => false,
+      onEvent: () => {},
+      subagentNames: ["general", "explore", "tester"],
+    });
+    const task = requests[0]!.tools?.find((tool) => tool.function.name === "task");
+    const parameters = task?.function.parameters as {
+      properties: { subagent_type: { enum: string[] } };
+    };
+    expect(parameters.properties.subagent_type.enum).toEqual(["general", "explore", "tester"]);
+  });
+
+  test("runSubAgent runs a named agent with its own prompt", async () => {
+    const { client, requests } = scripted([reply({ content: "done by tester" })]);
+    const result = await runSubAgent(
+      { name: "tester", task: "check the diff", systemPrompt: "SYS" },
+      {
+        client,
+        model: "m",
+        cwd: process.cwd(),
+        approver: async () => false,
+        onEvent: () => {},
+      },
+    );
+    expect(result).toEqual({ ok: true, output: "done by tester" });
+    expect(requests[0]!.messages[0]!.content).toBe("SYS");
+  });
+
+  test("the depth limit refuses nested sub-agents", async () => {
+    const { client } = scripted([]);
+    const result = await runSubAgent(
+      { name: "tester", task: "go", systemPrompt: "SYS" },
+      {
+        client,
+        model: "m",
+        cwd: process.cwd(),
+        approver: async () => false,
+        onEvent: () => {},
+        depth: 1,
+      },
+    );
+    expect(result.ok).toBe(false);
+    expect(result.output).toContain("cannot spawn further sub-agents");
   });
 });

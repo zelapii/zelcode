@@ -165,8 +165,13 @@ export default {
 } satisfies ZelcodePlugin;
 ```
 
-- `watermark` draws art behind the chat (first plugin that defines one wins);
+- `watermark` draws art behind the chat: the first plugin that returns a
+  string wins, and returning `undefined` defers to the next one;
   `watermarkFrames` + `watermarkFps` animate it.
+- Bundled sky plugins `plugins/night.ts`, `morning.ts` and `afternoon.ts` keep
+  the zelcode wordmark centered and decorate around it (moon, stars, sun,
+  clouds, birds) for their part of the day. Enable all three and the clock
+  picks the scene.
 - `commands` join the `/` menu and the command palette.
 - `prompt` customizes the composer, e.g. `{ "placeholder": "…", "height": 2 }`.
 - `theme` overrides palette tokens per mode: `{ "dark": { "accent": "#00ff00" } }`.
@@ -199,6 +204,7 @@ Typing `/` opens the command menu above the prompt box; `↑`/`↓` move, `Tab` 
 | `/find` | find in the session transcript |
 | `/fork` | fork the session into a new one |
 | `/fork-from` | fork from before an earlier message |
+| `/subagent` | pick, run, or create a sub-agent (`/subagent new <name> <desc>`) |
 | `/revert` | revert to before an earlier message |
 | `/diff` | show the workspace git diff |
 | `/update` | update this checkout from its git upstream (`/update check` to only report) |

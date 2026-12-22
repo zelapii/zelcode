@@ -1,3 +1,4 @@
+import { errorMessage, withRetry } from "../retry.ts";
 import { readSse, type SseEvent } from "./sse.ts";
 import {
   ApiError,
@@ -18,12 +19,17 @@ export interface ClientOptions {
   timeoutMs?: number;
 
   headerTimeoutMs?: number;
+
+  retries?: number;
+
+  retryDelayMs?: number;
 }
 
 export interface StreamCallbacks {
   onContent?: (delta: string) => void;
   onReasoning?: (delta: string) => void;
   onToolCall?: (delta: ToolCallDelta) => void;
+  onRetry?: (attempt: number, retries: number, message: string, delayMs: number) => void;
 }
 
 export interface StreamResult {
@@ -39,12 +45,16 @@ export class ZelClient {
   apiKey?: string;
   private readonly timeoutMs?: number;
   private readonly headerTimeoutMs?: number;
+  private readonly retries?: number;
+  private readonly retryDelayMs?: number;
 
   constructor(options: ClientOptions) {
     this.baseUrl = options.baseUrl.replace(/\/+$/, "");
     this.apiKey = options.apiKey;
     this.timeoutMs = options.timeoutMs;
     this.headerTimeoutMs = options.headerTimeoutMs;
+    this.retries = options.retries;
+    this.retryDelayMs = options.retryDelayMs;
   }
 
 
@@ -119,6 +129,15 @@ export class ZelClient {
 
 
   async listModels(signal?: AbortSignal): Promise<ModelInfo[]> {
+    return withRetry(() => this.listModelsOnce(signal), {
+      retries: this.retries,
+      delayMs: this.retryDelayMs,
+      signal,
+      shouldRetry: isRetryableError,
+    });
+  }
+
+  private async listModelsOnce(signal?: AbortSignal): Promise<ModelInfo[]> {
     const guard = this.guard(signal);
     try {
       let response: Response;
@@ -145,6 +164,35 @@ export class ZelClient {
   async streamChat(
     request: ChatRequest,
     callbacks: StreamCallbacks = {},
+    signal?: AbortSignal,
+  ): Promise<StreamResult> {
+    // A retry is only safe before anything reached the caller: once text or
+    // reasoning was shown, replaying the request would duplicate it.
+    let emitted = false;
+    const tracked: StreamCallbacks = {
+      ...callbacks,
+      onContent: (text) => {
+        emitted = true;
+        callbacks.onContent?.(text);
+      },
+      onReasoning: (text) => {
+        emitted = true;
+        callbacks.onReasoning?.(text);
+      },
+    };
+    return withRetry(() => this.streamChatOnce(request, tracked, signal), {
+      retries: this.retries,
+      delayMs: this.retryDelayMs,
+      signal,
+      shouldRetry: (error) => !emitted && isRetryableError(error),
+      onRetry: (info) =>
+        callbacks.onRetry?.(info.attempt, info.retries, errorMessage(info.error), info.delayMs),
+    });
+  }
+
+  private async streamChatOnce(
+    request: ChatRequest,
+    callbacks: StreamCallbacks,
     signal?: AbortSignal,
   ): Promise<StreamResult> {
     const guard = this.guard(signal);
@@ -250,4 +298,12 @@ export class ZelClient {
 
     return { content, reasoning, toolCalls, finishReason, usage };
   }
+}
+
+function isRetryableError(error: unknown): boolean {
+  if (error instanceof ApiError) {
+    return error.status === 408 || error.status === 429 || error.status >= 500;
+  }
+  if (error instanceof DOMException && error.name === "AbortError") return false;
+  return true;
 }

@@ -30,6 +30,7 @@ export type AgentEvent =
   | { type: "tool_approval"; call: ToolCall; approved: boolean }
   | { type: "tool_end"; call: ToolCall; ok: boolean; output: string }
   | { type: "usage"; usage: Usage }
+  | { type: "retry"; attempt: number; maxAttempts: number; message: string; delayMs: number }
   | { type: "compacted"; before: number; after: number }
   | { type: "turn_done" }
   | { type: "aborted" }
@@ -62,6 +63,8 @@ export interface TurnOptions {
   autoCompact?: { enabled: boolean; threshold: number };
 
   smallModel?: string;
+  subagentNames?: string[];
+  resolveSubagent?: (name: string) => Omit<SubAgentRequest, "name" | "task"> | undefined;
 }
 
 export const MAX_SUBAGENT_DEPTH = 1;
@@ -103,28 +106,32 @@ interface TaskArgs {
   subagent_type?: string;
 }
 
-async function runTask(rawArgs: string, options: TurnOptions): Promise<ToolResult> {
+export interface SubAgentRequest {
+  name: string;
+  task: string;
+  systemPrompt: string;
+  model?: string;
+  tools?: Record<string, boolean>;
+  permission?: Record<string, PermissionAction>;
+}
+
+export async function runSubAgent(
+  request: SubAgentRequest,
+  options: TurnOptions,
+): Promise<ToolResult> {
   const depth = options.depth ?? 0;
   if (depth >= MAX_SUBAGENT_DEPTH) {
     return { ok: false, output: "sub-agents cannot spawn further sub-agents; do the work yourself" };
   }
-  let args: TaskArgs;
-  try {
-    args = JSON.parse(rawArgs.trim() || "{}") as TaskArgs;
-  } catch {
-    return { ok: false, output: "invalid task arguments: expected a JSON object" };
-  }
-  if (typeof args.prompt !== "string" || !args.prompt.trim()) {
-    return { ok: false, output: "the task tool needs a prompt" };
-  }
-  const kind: AgentKind = options.agent === "plan" || args.subagent_type === "explore" ? "plan" : "build";
-  const name = args.description?.trim() || "sub-agent";
-  const history: ChatMessage[] = [{ role: "system", content: subAgentPrompt(kind, options.cwd) }];
+  const subHistory: ChatMessage[] = [{ role: "system", content: request.systemPrompt }];
   let final = "";
 
-  await runTurn(history, args.prompt, {
+  await runTurn(subHistory, request.task, {
     ...options,
-    agent: kind,
+    model: request.model ?? options.model,
+    agent: request.name,
+    tools: request.tools ?? options.tools,
+    permission: { ...options.permission, ...request.permission },
     depth: depth + 1,
     onEvent: (event) => {
       switch (event.type) {
@@ -132,7 +139,7 @@ async function runTask(rawArgs: string, options: TurnOptions): Promise<ToolResul
           if (event.text.trim()) final = event.text;
           break;
         case "tool_start":
-          options.onEvent({ ...event, description: `[${name}] ${event.description}` });
+          options.onEvent({ ...event, description: `[${request.name}] ${event.description}` });
           break;
         case "tool_end":
         case "error":
@@ -144,6 +151,32 @@ async function runTask(rawArgs: string, options: TurnOptions): Promise<ToolResul
     },
   });
   return { ok: true, output: final || "(sub-agent finished without a message)" };
+}
+
+async function runTask(rawArgs: string, options: TurnOptions): Promise<ToolResult> {
+  let args: TaskArgs;
+  try {
+    args = JSON.parse(rawArgs.trim() || "{}") as TaskArgs;
+  } catch {
+    return { ok: false, output: "invalid task arguments: expected a JSON object" };
+  }
+  if (typeof args.prompt !== "string" || !args.prompt.trim()) {
+    return { ok: false, output: "the task tool needs a prompt" };
+  }
+  const kind: AgentKind = options.agent === "plan" || args.subagent_type === "explore" ? "plan" : "build";
+  const name = args.description?.trim() || args.subagent_type || "sub-agent";
+  const custom = args.subagent_type ? options.resolveSubagent?.(args.subagent_type) : undefined;
+  return runSubAgent(
+    {
+      name,
+      task: args.prompt,
+      systemPrompt: custom?.systemPrompt ?? subAgentPrompt(kind, options.cwd),
+      model: custom?.model,
+      tools: custom?.tools,
+      permission: custom?.permission,
+    },
+    options,
+  );
 }
 
 export async function runTurn(
@@ -179,12 +212,16 @@ export async function runTurn(
         {
           model,
           messages: history,
-          tools: offerTools ? toolDefinitions(mode, options.tools) : undefined,
+          tools: offerTools
+            ? toolDefinitions(mode, options.tools, options.subagentNames)
+            : undefined,
           tool_choice: offerTools ? "auto" : undefined,
         },
         {
           onContent: (text) => onEvent({ type: "assistant_delta", text }),
           onReasoning: (text) => onEvent({ type: "reasoning_delta", text }),
+          onRetry: (attempt, maxAttempts, message, delayMs) =>
+            onEvent({ type: "retry", attempt, maxAttempts, message, delayMs }),
         },
         signal,
       );

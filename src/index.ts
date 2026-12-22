@@ -66,6 +66,11 @@ async function headless(config: Config): Promise<void> {
       case "aborted":
         process.stderr.write("\ninterrupted\n");
         break;
+      case "retry":
+        process.stderr.write(
+          `\nretrying in ${Math.round(event.delayMs / 1000)}s (${event.attempt}/${event.maxAttempts}): ${event.message}\n`,
+        );
+        break;
       case "reasoning_delta":
       case "assistant_done":
       case "tool_approval":

@@ -36,7 +36,7 @@ export interface ZelcodePlugin {
   name: string;
   description?: string;
 
-  watermark?: (width: number) => string;
+  watermark?: (width: number) => string | undefined;
 
   watermarkFrames?: (width: number) => string[];
 

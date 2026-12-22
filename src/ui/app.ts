@@ -12,15 +12,22 @@ import {
 } from "@opentui/core";
 import { ZelClient } from "../api/client.ts";
 import type { ChatMessage, ModelInfo, Usage } from "../api/types.ts";
-import { runTurn, type AgentEvent, type ApprovalRequest } from "../agent/loop.ts";
-import { agentCatalog, agentSpec, agentSystemPrompt, primaryAgents } from "../agent/agents.ts";
+import { runSubAgent, runTurn, type AgentEvent, type ApprovalRequest } from "../agent/loop.ts";
+import { agentCatalog, agentSpec, agentSystemPrompt, primaryAgents, type AgentSpec } from "../agent/agents.ts";
 import { compactMessages } from "../agent/compact.ts";
 import { describeCall } from "../agent/tools.ts";
 import type { Config } from "../config.ts";
-import { saveApiKey, updateZelcodeConfig, zelcodeHome, type ThemeMode } from "../settings.ts";
+import {
+  saveApiKey,
+  updateZelcodeConfig,
+  zelcodeHome,
+  type AgentConfig,
+  type ThemeMode,
+} from "../settings.ts";
 import { builtinPluginPath, loadPlugins, registerPluginTools } from "../plugin/load.ts";
 import { update } from "../update.ts";
 import type { PluginCommand, PluginContext, PluginKey } from "../plugin/types.ts";
+import { parseArt } from "./art.ts";
 import { matchesBinding } from "./keys.ts";
 import { SessionStore, timeAgo, type SessionRecord, type SessionStats } from "../session/store.ts";
 import { modelTierLabel } from "../models.ts";
@@ -89,6 +96,7 @@ const SLASH_COMMANDS: SlashCommand[] = [
   { name: "mcp", description: "list connected MCP servers and tools" },
   { name: "update", description: "check for and install updates" },
   { name: "menu", description: "open the sidebar menu" },
+  { name: "subagent", description: "run or create a sub-agent", takesArg: true },
   { name: "fork", description: "fork the session into a new one" },
   { name: "fork-from", description: "fork from an earlier message" },
   { name: "revert", description: "revert to before an earlier message" },
@@ -149,7 +157,7 @@ export async function runTui(config: Config): Promise<void> {
     headerTimeoutMs: config.headerTimeout,
   });
   const store = new SessionStore();
-  const agents = agentCatalog(config.agents);
+  let agents = agentCatalog(config.agents);
   let agent = "build";
   let session: SessionRecord = store.create({ model: config.model, cwd: config.cwd });
   session.history = [{ role: "system", content: agentSystemPrompt(agentSpec(agents, agent), config.cwd) }];
@@ -162,6 +170,7 @@ export async function runTui(config: Config): Promise<void> {
   let pendingApproval: PendingApproval | null = null;
   let dialog: DialogState | null = null;
   let leaderPending = false;
+  let retryPending = false;
   let sidebarOpen = false;
   let sidebarIndex = 0;
   let modelCache: ModelInfo[] = [];
@@ -172,14 +181,17 @@ export async function runTui(config: Config): Promise<void> {
   const findable: { el: Renderable; text: string }[] = [];
   const mcpConnections: McpConnection[] = [];
   let closeMcp: (() => void) | null = null;
-  let pluginWatermark: ((width: number) => string) | undefined;
+  const pluginWatermarks: ((width: number) => string | undefined)[] = [];
+  const pluginFrameSets: { frames: (width: number) => string[]; fps: number }[] = [];
+  let watermarkFrames: string[] = [];
+  let watermarkFps = 4;
   let pluginHeader: ((ctx: PluginContext) => string) | undefined;
   let pluginStatus: ((ctx: PluginContext) => string) | undefined;
   const pluginKeys: PluginKey[] = [];
   const pluginEventHandlers: ((event: AgentEvent) => void)[] = [];
-  let pluginWatermarkFrames: string[] = [];
-  let pluginWatermarkFps = 4;
   let watermarkLogo: TextRenderable | null = null;
+  let watermarkArt = "";
+  let watermarkBase: ColorRole = "border";
   let watermarkFrame = 0;
   let watermarkTimer: ReturnType<typeof setInterval> | null = null;
   const pluginCommands: SlashCommand[] = [];
@@ -346,36 +358,64 @@ export async function runTui(config: Config): Promise<void> {
       alignItems: "center",
       justifyContent: "center",
     });
-    const custom = pluginWatermarkFrames[0] ?? pluginWatermark?.(renderer.width);
-    const role: ColorRole = custom ? "muted" : "border";
+    // The first plugin that has something to say for this moment wins: the
+    // sky plugins return art only during their own part of the day.
+    let custom: string | undefined;
+    for (const set of pluginFrameSets) {
+      const frames = set.frames(renderer.width);
+      if (frames.length > 0) {
+        watermarkFrames = frames;
+        watermarkFps = set.fps;
+        custom = frames[0];
+        break;
+      }
+    }
+    if (!custom) {
+      for (const provider of pluginWatermarks) {
+        const art = provider(renderer.width);
+        if (art) {
+          custom = art;
+          break;
+        }
+      }
+    }
+    watermarkBase = custom ? "muted" : "border";
+    watermarkArt =
+      custom ??
+      (renderer.width >= 60
+        ? LOGO.split("\n")
+            .map((line) => line.replace(/█/g, "▒"))
+            .join("\n")
+        : "░ zelcode ░");
     const logo = new TextRenderable(renderer, {
-      content:
-        custom ??
-        (renderer.width >= 60
-          ? LOGO.split("\n")
-              .map((line) => line.replace(/█/g, "▒"))
-              .join("\n")
-          : "░ zelcode ░"),
-      fg: theme[role],
-      attributes: TextAttributes.DIM,
+      content: "",
+      fg: theme[watermarkBase],
+      attributes: custom ? TextAttributes.NONE : TextAttributes.DIM,
       wrapMode: "none",
       flexShrink: 0,
     });
+    const paintArt = (): void => {
+      logo.clear();
+      logo.add(parseArt(watermarkArt, watermarkBase, theme));
+    };
+    paintArt();
     box.add(logo);
     screen.add(box);
     watermark = box;
     watermarkLogo = logo;
-    if (pluginWatermarkFrames.length > 1) {
+    if (watermarkFrames.length > 1) {
       watermarkTimer = setInterval(() => {
         if (!watermarkLogo) return;
-        watermarkFrame = (watermarkFrame + 1) % pluginWatermarkFrames.length;
-        watermarkLogo.content = pluginWatermarkFrames[watermarkFrame]!;
-      }, Math.max(50, Math.round(1000 / pluginWatermarkFps)));
+        watermarkFrame = (watermarkFrame + 1) % watermarkFrames.length;
+        watermarkArt = watermarkFrames[watermarkFrame]!;
+        paintArt();
+      }, Math.max(50, Math.round(1000 / watermarkFps)));
       watermarkTimer.unref?.();
     }
     const painter = {
       apply: () => {
-        logo.fg = theme[role];
+        logo.fg = theme[watermarkBase];
+        paintArt();
       },
     };
     painters.push(painter);
@@ -771,12 +811,13 @@ export async function runTui(config: Config): Promise<void> {
       query: `/${token}`,
       onSelect: (item) => {
         const command = allCommands().find((c) => c.name === item.value);
-        if (command?.takesArg) {
+        if (!command) return;
+        if (command.takesArg && command.name !== token) {
           setComposer(`/${command.name} `);
           prompt.focus();
         } else {
           setComposer("");
-          void runCommand(command!.name, "");
+          void runCommand(command.name, "");
         }
       },
     };
@@ -910,6 +951,22 @@ export async function runTui(config: Config): Promise<void> {
     addInfo(`agent → ${spec.name}`);
   };
 
+  const subagentNames = (): string[] =>
+    agents.filter((spec) => spec.mode !== "primary").map((spec) => spec.name);
+
+  const resolveSubagent = (
+    name: string,
+  ): { systemPrompt: string; model?: string; tools?: Record<string, boolean>; permission?: Record<string, "ask" | "allow" | "deny"> } | undefined => {
+    const spec = agentSpec(agents, name);
+    if (!spec) return undefined;
+    return {
+      systemPrompt: agentSystemPrompt(spec, config.cwd),
+      model: spec.model,
+      tools: spec.tools,
+      permission: spec.permission,
+    };
+  };
+
   const openAgentPicker = (): void => {
     const list = primaryAgents(agents);
     openDialog({
@@ -999,6 +1056,7 @@ export async function runTui(config: Config): Promise<void> {
     mcp: "Agent",
     update: "General",
     menu: "General",
+    subagent: "Agent",
     fork: "Session",
     "fork-from": "Session",
     revert: "Session",
@@ -1152,7 +1210,18 @@ export async function runTui(config: Config): Promise<void> {
         reasoningEntry.content = reasoningText;
         break;
       }
+      case "retry":
+        retryPending = true;
+        setStatus(
+          `retrying in ${Math.round(event.delayMs / 1000)}s (${event.attempt}/${event.maxAttempts}) · ${event.message}`,
+          "warning",
+        );
+        break;
       case "assistant_delta": {
+        if (retryPending) {
+          retryPending = false;
+          setStatus("working…", "accent");
+        }
         if (!streamEntry) {
           streamEntry = addLine("", { role: "assistant", paddingLeft: 3 });
           streamText = "";
@@ -1239,6 +1308,8 @@ export async function runTui(config: Config): Promise<void> {
         permission: { ...config.permission, ...spec?.permission },
         autoCompact: config.autoCompact,
         smallModel: config.smallModel,
+        subagentNames: subagentNames(),
+        resolveSubagent,
         approver: yolo ? async () => true : approver,
         onEvent: onAgentEvent,
         signal: aborter.signal,
@@ -1300,6 +1371,51 @@ export async function runTui(config: Config): Promise<void> {
       case "diff":
         await showDiff();
         break;
+      case "subagent": {
+        const [first, ...rest] = argument.split(/\s+/).filter(Boolean);
+        if (!first) {
+          openDialog({
+            kind: "dialog",
+            title: "Sub-agents",
+            items: agents
+              .filter((spec) => spec.mode !== "primary")
+              .map((spec) => ({
+                label: spec.name,
+                description: spec.description,
+                value: spec.name,
+              })),
+            index: 0,
+            query: "",
+            onSelect: (item) => {
+              setComposer(`/subagent ${item.value} `);
+              prompt.focus();
+            },
+          });
+          break;
+        }
+        if (first === "new") {
+          const [name, ...description] = rest;
+          if (!name) {
+            addInfo("usage: /subagent new <name> <description>");
+            break;
+          }
+          await createSubAgent(name, description.join(" "));
+          break;
+        }
+        const spec = agentSpec(agents, first);
+        if (!spec) {
+          addError(`unknown agent ${first}`);
+          break;
+        }
+        const task = rest.join(" ");
+        if (!task) {
+          setComposer(`/subagent ${first} `);
+          prompt.focus();
+          break;
+        }
+        await runSubAgentForeground(spec, task);
+        break;
+      }
       case "menu":
         openSidebar();
         break;
@@ -1678,6 +1794,89 @@ export async function runTui(config: Config): Promise<void> {
   };
 
 
+  const runSubAgentForeground = async (spec: AgentSpec, task: string): Promise<void> => {
+    if (busy) {
+      addInfo("wait for the current turn to finish");
+      return;
+    }
+    busy = true;
+    aborter = new AbortController();
+    setStatus(`sub-agent ${spec.name}…`, "accent");
+    addLine(`◈ ${spec.name} · ${task}`, { role: "tool", paddingLeft: 3, marginBottom: 1 });
+    const subHistory: ChatMessage[] = [
+      { role: "system", content: agentSystemPrompt(spec, config.cwd) },
+    ];
+    let final = "";
+    try {
+      await runTurn(subHistory, task, {
+        client,
+        model: spec.model ?? model,
+        cwd: config.cwd,
+        agent: spec.name,
+        tools: spec.tools,
+        permission: { ...config.permission, ...spec.permission },
+        approver: yolo ? async () => true : approver,
+        signal: aborter.signal,
+        autoCompact: config.autoCompact,
+        smallModel: config.smallModel,
+        maxSteps: config.maxSteps,
+        subagentNames: subagentNames(),
+        resolveSubagent,
+        onEvent: (event) => {
+          switch (event.type) {
+            case "assistant_done":
+              if (event.text.trim()) final = event.text;
+              break;
+            case "tool_start":
+              addLine(`  ${event.description}`, { role: "muted", paddingLeft: 5 });
+              break;
+            case "tool_end":
+              addLine(preview(event.ok ? event.output : `failed: ${event.output}`), {
+                role: event.ok ? "muted" : "danger",
+                paddingLeft: 7,
+                marginBottom: 1,
+              });
+              break;
+            case "usage":
+              noteUsage(event.usage);
+              break;
+            case "error":
+              addError(event.message);
+              break;
+            default:
+              break;
+          }
+        },
+      });
+    } catch (error) {
+      addError((error as Error).message);
+    } finally {
+      busy = false;
+      aborter = null;
+      setStatus("ready");
+    }
+    if (final) addLine(final, { role: "assistant", paddingLeft: 3, marginBottom: 1 });
+  };
+
+  const createSubAgent = async (name: string, description: string): Promise<void> => {
+    if (agentSpec(agents, name)) {
+      addInfo(`an agent named ${name} already exists`);
+      return;
+    }
+    const spec: AgentConfig = {
+      description: description || `the ${name} sub-agent`,
+      mode: "subagent",
+      prompt: `You are the "${name}" sub-agent of zelcode. ${
+        description || "Handle the job you are given."
+      }\nWork only inside the job you are given, then report back concisely.`,
+    };
+    config.agents = { ...config.agents, [name]: spec };
+    agents = agentCatalog(config.agents);
+    await updateZelcodeConfig({ agent: config.agents });
+    addLine(`◈ created sub-agent ${name}`, { role: "success", paddingLeft: 3, marginBottom: 1 });
+    addInfo(`run it with /subagent ${name} <task>, or let the task tool pick it`);
+  };
+
   interface SidebarItem {
     label: string;
     run: () => void;
@@ -1984,10 +2183,9 @@ export async function runTui(config: Config): Promise<void> {
         promptCustom.placeholder ??= plugin.prompt.placeholder;
         promptCustom.height ??= plugin.prompt.height;
       }
-      pluginWatermark ??= plugin.watermark;
-      if (pluginWatermarkFrames.length === 0 && plugin.watermarkFrames) {
-        pluginWatermarkFrames = plugin.watermarkFrames(renderer.width);
-        pluginWatermarkFps = plugin.watermarkFps ?? pluginWatermarkFps;
+      if (plugin.watermark) pluginWatermarks.push(plugin.watermark);
+      if (plugin.watermarkFrames) {
+        pluginFrameSets.push({ frames: plugin.watermarkFrames, fps: plugin.watermarkFps ?? 4 });
       }
       for (const command of plugin.commands ?? []) {
         pluginCommands.push({ name: command.name, description: command.description });
