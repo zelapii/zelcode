@@ -1,0 +1,2058 @@
+import { readdir } from "node:fs/promises";
+import { join } from "node:path";
+import {
+  BoxRenderable,
+  RenderableEvents,
+  ScrollBoxRenderable,
+  TextAttributes,
+  TextRenderable,
+  createCliRenderer,
+  type KeyEvent,
+  type Renderable,
+} from "@opentui/core";
+import { ZelClient } from "../api/client.ts";
+import type { ChatMessage, ModelInfo, Usage } from "../api/types.ts";
+import { runTurn, type AgentEvent, type ApprovalRequest } from "../agent/loop.ts";
+import { agentCatalog, agentSpec, agentSystemPrompt, primaryAgents } from "../agent/agents.ts";
+import { compactMessages } from "../agent/compact.ts";
+import { describeCall } from "../agent/tools.ts";
+import type { Config } from "../config.ts";
+import { saveApiKey, updateZelcodeConfig, zelcodeHome, type ThemeMode } from "../settings.ts";
+import { builtinPluginPath, loadPlugins, registerPluginTools } from "../plugin/load.ts";
+import { update } from "../update.ts";
+import type { PluginCommand, PluginContext, PluginKey } from "../plugin/types.ts";
+import { matchesBinding } from "./keys.ts";
+import { SessionStore, timeAgo, type SessionRecord, type SessionStats } from "../session/store.ts";
+import { modelTierLabel } from "../models.ts";
+import { connectMcpServers, type McpConnection } from "../mcp/index.ts";
+import { LOGO } from "./brand.ts";
+import { runOnboarding } from "./onboarding.ts";
+import { Prompt } from "./prompt.ts";
+import { setTheme, setThemeOverrides, theme, type Theme } from "./theme.ts";
+
+type ColorRole = keyof Theme;
+
+interface PendingApproval {
+  request: ApprovalRequest;
+  resolve: (approved: boolean) => void;
+}
+
+interface SlashCommand {
+  name: string;
+  description: string;
+  takesArg?: boolean;
+}
+
+interface DialogItem {
+  label: string;
+  description?: string;
+  /** Section header shown above the item when the dialog groups them. */
+  category?: string;
+  value: string;
+}
+
+interface DialogState {
+  /** `slash` is driven by the composer text; `dialog` captures its own search. */
+  kind: "slash" | "dialog";
+  title: string;
+  items: DialogItem[];
+  index: number;
+  query: string;
+  /** Shown before `query` in the header (e.g. `@`) without affecting filtering. */
+  queryPrefix?: string;
+  /** Render `category` headers between item groups (command palette). */
+  grouped?: boolean;
+  /** Footer hint override. */
+  hints?: string;
+  onSelect: (item: DialogItem) => void;
+  onDelete?: (item: DialogItem) => void;
+  /** Rebuild `items` when the search query changes (find in session). */
+  onQueryChange?: (query: string, state: DialogState) => void;
+  /** Called for the item under the cursor as it moves (live jump). */
+  onHighlight?: (item: DialogItem | undefined) => void;
+}
+
+const SLASH_COMMANDS: SlashCommand[] = [
+  { name: "help", description: "list slash commands" },
+  { name: "model", description: "select or switch the model", takesArg: true },
+  { name: "models", description: "select a model from the catalogue" },
+  { name: "agent", description: "select build or plan agent" },
+  { name: "sessions", description: "resume a saved session" },
+  { name: "new", description: "start a new session" },
+  { name: "rename", description: "name the current session", takesArg: true },
+  { name: "theme", description: "select the terminal palette" },
+  { name: "stats", description: "token usage and session details" },
+  { name: "compact", description: "summarize the conversation to free context" },
+  { name: "undo", description: "undo the last message" },
+  { name: "redo", description: "redo the last undone message" },
+  { name: "find", description: "find in the session transcript" },
+  { name: "mcp", description: "list connected MCP servers and tools" },
+  { name: "update", description: "check for and install updates" },
+  { name: "menu", description: "open the sidebar menu" },
+  { name: "fork", description: "fork the session into a new one" },
+  { name: "fork-from", description: "fork from an earlier message" },
+  { name: "revert", description: "revert to before an earlier message" },
+  { name: "diff", description: "show the workspace git diff" },
+  { name: "clear", description: "clear the transcript" },
+  { name: "yolo", description: "toggle auto-approval of tools" },
+  { name: "key", description: "show or set the API key", takesArg: true },
+  { name: "quit", description: "exit zelcode" },
+];
+
+const TOOL_PREVIEW_LINES = 10;
+const MENU_ROWS = 8;
+
+function preview(text: string, lines = TOOL_PREVIEW_LINES): string {
+  const all = text.trimEnd().split("\n");
+  if (all.length <= lines) return all.join("\n");
+  return [...all.slice(0, lines), `… (+${all.length - lines} lines)`].join("\n");
+}
+
+function formatDuration(ms: number): string {
+  const total = Math.max(1, Math.round(ms / 1000));
+  if (total < 60) return `${total}s`;
+  const minutes = Math.floor(total / 60);
+  const seconds = total % 60;
+  return seconds ? `${minutes}m ${seconds}s` : `${minutes}m`;
+}
+
+function formatTokens(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+  return `${n}`;
+}
+
+const emptyStats = (): SessionStats => ({ input: 0, output: 0, cached: 0, context: 0 });
+
+export async function runTui(config: Config): Promise<void> {
+  setTheme(config.theme);
+  const renderer = await createCliRenderer({
+    exitOnCtrlC: false,
+    backgroundColor: theme.background,
+  });
+
+  if (config.onboard) {
+    const result = await runOnboarding(renderer, {
+      initialKey: config.apiKey,
+      initialTheme: config.theme,
+    });
+    if (result) {
+      if (result.apiKey) config.apiKey = result.apiKey;
+      setTheme(result.theme);
+    }
+  }
+
+  const client = new ZelClient({
+    baseUrl: config.baseUrl,
+    apiKey: config.apiKey,
+    timeoutMs: config.requestTimeout,
+    headerTimeoutMs: config.headerTimeout,
+  });
+  const store = new SessionStore();
+  const agents = agentCatalog(config.agents);
+  let agent = "build";
+  let session: SessionRecord = store.create({ model: config.model, cwd: config.cwd });
+  session.history = [{ role: "system", content: agentSystemPrompt(agentSpec(agents, agent), config.cwd) }];
+  let history: ChatMessage[] = session.history;
+  let stats: SessionStats = emptyStats();
+  let model = config.model;
+  let yolo = config.yolo;
+  let busy = false;
+  let aborter: AbortController | null = null;
+  let pendingApproval: PendingApproval | null = null;
+  let dialog: DialogState | null = null;
+  let leaderPending = false;
+  let sidebarOpen = false;
+  let sidebarIndex = 0;
+  let modelCache: ModelInfo[] = [];
+  /** Snapshots before each user turn, for undo/redo. */
+  const undoStack: ChatMessage[][] = [];
+  const redoStack: ChatMessage[][] = [];
+  /** Rendered transcript rows a find can jump to. */
+  const findable: { el: Renderable; text: string }[] = [];
+  const mcpConnections: McpConnection[] = [];
+  let closeMcp: (() => void) | null = null;
+  let pluginWatermark: ((width: number) => string) | undefined;
+  let pluginHeader: ((ctx: PluginContext) => string) | undefined;
+  let pluginStatus: ((ctx: PluginContext) => string) | undefined;
+  const pluginKeys: PluginKey[] = [];
+  const pluginEventHandlers: ((event: AgentEvent) => void)[] = [];
+  let pluginWatermarkFrames: string[] = [];
+  let pluginWatermarkFps = 4;
+  let watermarkLogo: TextRenderable | null = null;
+  let watermarkFrame = 0;
+  let watermarkTimer: ReturnType<typeof setInterval> | null = null;
+  const pluginCommands: SlashCommand[] = [];
+  const pluginRunners = new Map<string, PluginCommand>();
+
+  const allCommands = (): SlashCommand[] => [...SLASH_COMMANDS, ...pluginCommands];
+  let streamEntry: TextRenderable | null = null;
+  let reasoningEntry: TextRenderable | null = null;
+  let streamText = "";
+  let reasoningText = "";
+  let turnStartedAt = 0;
+  let statusRole: ColorRole = "mutedStrong";
+  const painters: { apply: () => void }[] = [];
+  const transcriptChildren: Renderable[] = [];
+  let watermark: BoxRenderable | null = null;
+  let watermarkPainter: { apply: () => void } | null = null;
+
+  // ---- layout -----------------------------------------------------------
+
+  // One full-screen surface in the final palette: the renderer's own
+  // background was fixed at creation, before onboarding could change the theme.
+  const screen = new BoxRenderable(renderer, {
+    flexDirection: "column",
+    flexGrow: 1,
+    backgroundColor: theme.background,
+  });
+  renderer.root.add(screen);
+
+  const header = new BoxRenderable(renderer, {
+    height: 1,
+    flexDirection: "row",
+    justifyContent: "space-between",
+    paddingLeft: 1,
+    paddingRight: 1,
+    backgroundColor: theme.surfaceRaised,
+  });
+  const brand = new TextRenderable(renderer, {
+    content: "zelcode",
+    fg: theme.accent,
+    attributes: TextAttributes.BOLD,
+  });
+  const headerModel = new TextRenderable(renderer, {
+    content: "",
+    fg: theme.muted,
+  });
+  header.add(brand);
+  header.add(headerModel);
+
+  const transcript = new ScrollBoxRenderable(renderer, {
+    flexGrow: 1,
+    paddingLeft: 1,
+    paddingRight: 1,
+    scrollY: true,
+    scrollX: false,
+    stickyScroll: true,
+    stickyStart: "bottom",
+    zIndex: 1,
+    backgroundColor: "transparent",
+  });
+
+  const statusBar = new BoxRenderable(renderer, {
+    height: 1,
+    flexDirection: "row",
+    justifyContent: "space-between",
+    paddingLeft: 1,
+    paddingRight: 1,
+  });
+  const statusText = new TextRenderable(renderer, {
+    content: "ready",
+    fg: theme.mutedStrong,
+  });
+  const statsText = new TextRenderable(renderer, {
+    content: "",
+    fg: theme.mutedStrong,
+  });
+  statusBar.add(statusText);
+  statusBar.add(statsText);
+
+  const menuBox = new BoxRenderable(renderer, {
+    flexDirection: "column",
+    marginLeft: 1,
+    marginRight: 1,
+    paddingLeft: 1,
+    paddingRight: 1,
+    border: true,
+    borderStyle: "rounded",
+    borderColor: theme.border,
+    backgroundColor: theme.surface,
+    flexShrink: 0,
+    visible: false,
+  });
+
+  const prompt = new Prompt(renderer, theme, {
+    placeholder: "Ask zelcode to build something…  (Enter sends · Shift+Enter adds a line)",
+    onSubmit: (text) => {
+      void submit(text);
+    },
+    onChange: (text) => {
+      onComposerChange(text);
+    },
+  });
+  const composer = prompt.container;
+
+  const composerText = (): string => prompt.text();
+
+  const setComposer = (text: string): void => {
+    prompt.setText(text);
+  };
+
+  const onComposerChange = (text: string): void => {
+    updateSlashMenu(text);
+    void updateFileMenu(text);
+  };
+
+  const sidebar = new BoxRenderable(renderer, {
+    position: "absolute",
+    top: 0,
+    bottom: 0,
+    left: 0,
+    width: 34,
+    zIndex: 10,
+    flexDirection: "column",
+    paddingLeft: 1,
+    paddingRight: 1,
+    border: true,
+    borderStyle: "rounded",
+    borderColor: theme.border,
+    backgroundColor: theme.surface,
+    visible: false,
+  });
+
+  screen.add(header);
+  screen.add(transcript);
+  screen.add(statusBar);
+  screen.add(menuBox);
+  screen.add(composer);
+  screen.add(sidebar);
+
+  // ---- transcript -------------------------------------------------------
+
+  const setStatus = (text: string, role: ColorRole = "mutedStrong"): void => {
+    statusRole = role;
+    const extra = text === "ready" ? pluginStatus?.(pluginCtx()) : undefined;
+    statusText.content = extra ? `${text} · ${extra}` : text;
+    statusText.fg = theme[role];
+  };
+
+  interface LineStyle {
+    role: ColorRole;
+    attrs?: number;
+    paddingLeft?: number;
+    marginTop?: number;
+    marginBottom?: number;
+  }
+
+  // ---- watermark --------------------------------------------------------
+
+  /**
+   * The dim logo behind the chat: shade glyphs in a near-background color,
+   * painted under a transparent transcript, so it shows through wherever no
+   * message covers it - a terminal stand-in for a blurred, translucent layer.
+   */
+  const showWatermark = (): void => {
+    if (watermark) return;
+    const box = new BoxRenderable(renderer, {
+      position: "absolute",
+      top: 1,
+      bottom: 6,
+      left: 0,
+      right: 0,
+      zIndex: 0,
+      flexDirection: "column",
+      alignItems: "center",
+      justifyContent: "center",
+    });
+    const custom = pluginWatermarkFrames[0] ?? pluginWatermark?.(renderer.width);
+    const role: ColorRole = custom ? "muted" : "border";
+    const logo = new TextRenderable(renderer, {
+      content:
+        custom ??
+        (renderer.width >= 60
+          ? LOGO.split("\n")
+              .map((line) => line.replace(/█/g, "▒"))
+              .join("\n")
+          : "░ zelcode ░"),
+      fg: theme[role],
+      attributes: TextAttributes.DIM,
+      wrapMode: "none",
+      flexShrink: 0,
+    });
+    box.add(logo);
+    screen.add(box);
+    watermark = box;
+    watermarkLogo = logo;
+    if (pluginWatermarkFrames.length > 1) {
+      watermarkTimer = setInterval(() => {
+        if (!watermarkLogo) return;
+        watermarkFrame = (watermarkFrame + 1) % pluginWatermarkFrames.length;
+        watermarkLogo.content = pluginWatermarkFrames[watermarkFrame]!;
+      }, Math.max(50, Math.round(1000 / pluginWatermarkFps)));
+      watermarkTimer.unref?.();
+    }
+    const painter = {
+      apply: () => {
+        logo.fg = theme[role];
+      },
+    };
+    painters.push(painter);
+    watermarkPainter = painter;
+  };
+
+  /** The watermark belongs to an empty, idle chat (and never under the sidebar). */
+  const syncWatermark = (): void => {
+    if (!watermark) return;
+    watermark.visible = !sidebarOpen && !busy && history.length <= 1;
+  };
+
+  /** One flat transcript line, indented to the message gutter. */
+  const addLine = (content: string, style: LineStyle): TextRenderable => {
+    const el = new TextRenderable(renderer, {
+      content,
+      fg: theme[style.role],
+      attributes: style.attrs ?? TextAttributes.NONE,
+      wrapMode: "word",
+      paddingLeft: style.paddingLeft ?? 0,
+      marginTop: style.marginTop ?? 0,
+      marginBottom: style.marginBottom ?? 0,
+    });
+    painters.push({
+      apply: () => {
+        el.fg = theme[style.role];
+      },
+    });
+    transcript.add(el);
+    transcriptChildren.push(el);
+    findable.push({ el, text: content });
+    return el;
+  };
+
+  /** The one block in the transcript: the user's message with the agent's rule. */
+  const addUserMessage = (text: string): void => {
+    const borderRole: ColorRole = agent === "plan" ? "warning" : "accent";
+    const box = new BoxRenderable(renderer, {
+      flexDirection: "column",
+      width: "100%",
+      marginBottom: 1,
+      paddingLeft: 1,
+      paddingRight: 1,
+      border: ["left"],
+      borderColor: theme[borderRole],
+      backgroundColor: theme.surfaceRaised,
+    });
+    const el = new TextRenderable(renderer, {
+      content: text,
+      fg: theme.text,
+      wrapMode: "word",
+    });
+    box.add(el);
+    transcript.add(box);
+    transcriptChildren.push(box);
+    findable.push({ el: box, text });
+    painters.push({
+      apply: () => {
+        box.backgroundColor = theme.surfaceRaised;
+        box.borderColor = theme[borderRole];
+      },
+    });
+  };
+
+  /** A two-tone label/value row, indented to the message gutter. */
+  const addRow = (label: string, value: string, role: ColorRole = "textSecondary"): void => {
+    const row = new BoxRenderable(renderer, {
+      flexDirection: "row",
+      paddingLeft: 3,
+      flexShrink: 0,
+    });
+    const labelEl = new TextRenderable(renderer, {
+      content: label.padEnd(11),
+      fg: theme.mutedStrong,
+      flexShrink: 0,
+    });
+    const valueEl = new TextRenderable(renderer, {
+      content: value,
+      fg: theme[role],
+      wrapMode: "word",
+      flexGrow: 1,
+    });
+    row.add(labelEl);
+    row.add(valueEl);
+    transcript.add(row);
+    transcriptChildren.push(row);
+    findable.push({ el: row, text: `${label} ${value}` });
+    painters.push({
+      apply: () => {
+        labelEl.fg = theme.mutedStrong;
+        valueEl.fg = theme[role];
+      },
+    });
+  };
+
+  const toolIcon = (name: string): string =>
+    ({ bash: "$", read_file: "→", write_file: "←", edit_file: "±", list_files: "≡", task: "◈" })[name] ??
+    "⏺";
+
+  const addInfo = (text: string): void => {
+    addLine(text, {
+      role: "mutedStrong",
+      attrs: TextAttributes.ITALIC,
+      paddingLeft: 3,
+      marginBottom: 1,
+    });
+  };
+
+  const addError = (text: string): void => {
+    addLine(`Error: ${text}`, { role: "danger", paddingLeft: 3, marginBottom: 1 });
+  };
+
+  const clearTranscript = (): void => {
+    for (const child of transcriptChildren) transcript.remove(child);
+    transcriptChildren.length = 0;
+    findable.length = 0;
+    painters.length = 0;
+    streamEntry = null;
+    reasoningEntry = null;
+    streamText = "";
+    reasoningText = "";
+    showWatermark();
+    syncWatermark();
+  };
+
+  /** The "Build · model · 12s" line under the finished answer. */
+  const addTurnFooter = (): void => {
+    if (!turnStartedAt) return;
+    const label = `${titlecase(agent)} · ${modelLabel(model)} · ${formatDuration(
+      Date.now() - turnStartedAt,
+    )}`;
+    turnStartedAt = 0;
+    addLine(label, { role: "mutedStrong", paddingLeft: 3, marginBottom: 1 });
+  };
+
+  const sessionLabel = (): string => session.title || session.id.slice(0, 8);
+
+  const modelLabel = (id: string): string => config.modelLabels[id] ?? id;
+
+  const titlecase = (text: string): string => text.charAt(0).toUpperCase() + text.slice(1);
+
+  const pluginCtx = (): PluginContext => ({
+    print: addInfo,
+    model: () => model,
+    agent: () => agent,
+    cwd: config.cwd,
+  });
+
+  const updateHeader = (): void => {
+    const extra = pluginHeader?.(pluginCtx());
+    headerModel.content = [`${modelLabel(model)} · ${agent} · ${sessionLabel()}`, extra]
+      .filter(Boolean)
+      .join(" · ");
+  };
+
+  const updateStatsText = (): void => {
+    statsText.content = stats.context
+      ? `ctx ${formatTokens(stats.context)} · in ${formatTokens(stats.input)} · out ${formatTokens(stats.output)}`
+      : "";
+  };
+
+  const renderHistory = (): void => {
+    for (const message of history) {
+      if (message.role === "system") continue;
+      if (message.role === "user") {
+        addUserMessage(message.content ?? "");
+      } else if (message.role === "assistant") {
+        if (message.content) {
+          addLine(message.content, { role: "assistant", paddingLeft: 3, marginBottom: 1 });
+        }
+        for (const call of message.tool_calls ?? []) {
+          addLine(`${toolIcon(call.function.name)} ${describeCall(call.function.name, call.function.arguments)}`, {
+            role: "tool",
+            paddingLeft: 3,
+            marginBottom: 1,
+          });
+        }
+      } else if (message.role === "tool") {
+        addLine(preview(message.content ?? ""), { role: "muted", paddingLeft: 5, marginBottom: 1 });
+      }
+    }
+  };
+
+  // ---- palette ----------------------------------------------------------
+
+  const repaint = (): void => {
+    screen.backgroundColor = theme.background;
+    header.backgroundColor = theme.surfaceRaised;
+    brand.fg = theme.accent;
+    headerModel.fg = theme.muted;
+    transcript.backgroundColor = "transparent";
+    statusText.fg = theme[statusRole];
+    statsText.fg = theme.mutedStrong;
+    prompt.repaint(theme);
+    menuBox.borderColor = theme.border;
+    menuBox.backgroundColor = theme.surface;
+    for (const painter of painters) painter.apply();
+    renderDialog();
+    renderSidebar();
+  };
+
+  const applyTheme = (mode: ThemeMode): void => {
+    config.theme = mode;
+    setTheme(mode);
+    repaint();
+    addInfo(`theme → ${mode}`);
+    void updateZelcodeConfig({ theme: mode });
+  };
+
+  // ---- sessions ---------------------------------------------------------
+
+  const persist = async (force = false): Promise<void> => {
+    if (!force && history.length <= 1) return;
+    session.history = history;
+    session.model = model;
+    session.stats = stats;
+    try {
+      await store.save(session);
+    } catch (error) {
+      addError(`could not save the session: ${(error as Error).message}`);
+    }
+  };
+
+  const startNewSession = (): void => {
+    session = store.create({ model, cwd: config.cwd });
+    session.history = [{ role: "system", content: agentSystemPrompt(agentSpec(agents, agent), config.cwd) }];
+    history = session.history;
+    stats = emptyStats();
+    updateStatsText();
+    clearTranscript();
+    updateHeader();
+  };
+
+  const resumeSession = (id: string): void => {
+    if (busy) {
+      addInfo("wait for the current turn to finish before switching sessions");
+      return;
+    }
+    void (async () => {
+      const record = await store.load(id);
+      if (!record) {
+        addError(`session ${id} could not be loaded`);
+        return;
+      }
+      session = record;
+      history = record.history;
+      if (record.model) model = record.model;
+      if (record.history[0]?.role === "system") {
+        record.history[0].content = agentSystemPrompt(agentSpec(agents, agent), config.cwd);
+      }
+      stats = record.stats ? { ...record.stats } : emptyStats();
+      updateStatsText();
+      clearTranscript();
+      updateHeader();
+      renderHistory();
+      syncWatermark();
+      addInfo(`resumed ${sessionLabel()} · ${history.length} messages`);
+    })();
+  };
+
+  // ---- dialog -----------------------------------------------------------
+
+  const filteredItems = (state: DialogState): DialogItem[] => {
+    const query = state.query.trim().toLowerCase();
+    if (!query) return state.items;
+    return state.items.filter(
+      (item) =>
+        item.label.toLowerCase().includes(query) ||
+        item.description?.toLowerCase().includes(query) ||
+        item.category?.toLowerCase().includes(query),
+    );
+  };
+
+  const renderDialog = (): void => {
+    for (const child of menuBox.getChildren()) menuBox.remove(child);
+    if (!dialog) {
+      menuBox.visible = false;
+      return;
+    }
+    const items = filteredItems(dialog);
+    // The grouped palette uses the room the terminal has; pickers stay compact.
+    const budget = dialog.grouped ? Math.max(6, renderer.height - 10) : MENU_ROWS;
+    const start = Math.max(0, Math.min(dialog.index - budget + 1, items.length - budget));
+    const visible = items.slice(start, start + budget);
+    const query = `${dialog.queryPrefix ?? ""}${dialog.query}`;
+    menuBox.add(
+      new TextRenderable(renderer, {
+        flexShrink: 0,
+        content: `${dialog.title}${query ? `  ${query}` : ""}`,
+        fg: theme.mutedStrong,
+        attributes: TextAttributes.BOLD,
+      }),
+    );
+    if (visible.length === 0) {
+      menuBox.add(
+        new TextRenderable(renderer, { flexShrink: 0, content: "  no matches", fg: theme.muted }),
+      );
+    }
+    let lastCategory: string | undefined;
+    visible.forEach((item, i) => {
+      if (dialog!.grouped && item.category && item.category !== lastCategory) {
+        lastCategory = item.category;
+        menuBox.add(
+          new TextRenderable(renderer, {
+            flexShrink: 0,
+            content: item.category,
+            fg: theme.mutedStrong,
+            attributes: TextAttributes.BOLD,
+          }),
+        );
+      }
+      const selected = start + i === dialog!.index;
+      const description = item.description ? `  ${item.description}` : "";
+      menuBox.add(
+        new TextRenderable(renderer, {
+          flexShrink: 0,
+          content: `${selected ? "› " : "  "}${item.label}${description}`,
+          fg: selected ? theme.accent : theme.textSecondary,
+          attributes: selected ? TextAttributes.BOLD : TextAttributes.NONE,
+        }),
+      );
+    });
+    const hints =
+      dialog.hints ??
+      (dialog.kind === "slash"
+        ? "↑/↓ move · Enter run · Esc close"
+        : `↑/↓ move · Enter select · type to search${dialog.onDelete ? " · Ctrl+D delete" : ""} · Esc close`);
+    menuBox.add(
+      new TextRenderable(renderer, { flexShrink: 0, content: hints, fg: theme.mutedStrong }),
+    );
+    // Auto height: the rows can wrap, so a counted height would clip or
+    // squeeze them (Yoga shrinks overflowing children).
+    menuBox.height = "auto";
+    menuBox.visible = true;
+  };
+
+  const openDialog = (state: DialogState): void => {
+    dialog = state;
+    if (state.kind === "dialog") prompt.blur();
+    renderDialog();
+    state.onHighlight?.(filteredItems(state)[state.index]);
+  };
+
+  const closeDialog = (): void => {
+    const wasDialog = dialog?.kind === "dialog";
+    dialog = null;
+    renderDialog();
+    if (wasDialog) prompt.focus();
+  };
+
+  const moveDialog = (delta: number): void => {
+    if (!dialog) return;
+    const count = filteredItems(dialog).length;
+    if (count === 0) return;
+    dialog.index = (dialog.index + delta + count) % count;
+    renderDialog();
+    dialog.onHighlight?.(filteredItems(dialog)[dialog.index]);
+  };
+
+  const setDialogQuery = (query: string): void => {
+    if (!dialog) return;
+    dialog.query = query;
+    dialog.onQueryChange?.(query, dialog);
+    dialog.index = 0;
+    renderDialog();
+    dialog.onHighlight?.(filteredItems(dialog)[0]);
+  };
+
+  const chooseDialog = (): void => {
+    if (!dialog) return;
+    const item = filteredItems(dialog)[dialog.index];
+    const onSelect = dialog.onSelect;
+    closeDialog();
+    if (item) onSelect(item);
+  };
+
+  const updateSlashMenu = (value: string): void => {
+    if (dialog?.kind === "dialog") return;
+    if (!value.startsWith("/") || value.slice(1).includes(" ")) {
+      if (dialog?.title === "commands") closeDialog();
+      return;
+    }
+    const token = value.slice(1).toLowerCase();
+    const matches = allCommands().filter((command) => command.name.startsWith(token));
+    if (matches.length === 0) {
+      if (dialog?.title === "commands") closeDialog();
+      return;
+    }
+    // An exactly typed command is what Enter should run, not the first prefix
+    // match (e.g. "/models" must not complete to "/model ").
+    const exact = matches.findIndex((command) => command.name === token);
+    dialog = {
+      kind: "slash",
+      title: "commands",
+      items: matches.map((command) => ({
+        label: `/${command.name}`,
+        description: command.description,
+        value: command.name,
+      })),
+      index: exact >= 0 ? exact : 0,
+      query: `/${token}`,
+      onSelect: (item) => {
+        const command = allCommands().find((c) => c.name === item.value);
+        if (command?.takesArg) {
+          setComposer(`/${command.name} `);
+          prompt.focus();
+        } else {
+          setComposer("");
+          void runCommand(command!.name, "");
+        }
+      },
+    };
+    renderDialog();
+  };
+
+  // ---- @file completion --------------------------------------------------
+
+  let workspaceFileCache: string[] | null = null;
+  let fileMenuGeneration = 0;
+
+  /** Every workspace file, once per session, for `@` completion. */
+  const workspaceFiles = async (): Promise<string[]> => {
+    if (workspaceFileCache) return workspaceFileCache;
+    const files: string[] = [];
+    const walk = async (dir: string, depth: number, prefix: string): Promise<void> => {
+      if (files.length >= 1000 || depth > 8) return;
+      let entries;
+      try {
+        entries = await readdir(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      entries.sort((a, b) => Number(b.isDirectory()) - Number(a.isDirectory()) || a.name.localeCompare(b.name));
+      for (const entry of entries) {
+        if (files.length >= 1000) return;
+        if (entry.name === ".git" || entry.name === "node_modules") continue;
+        const relative = prefix ? `${prefix}/${entry.name}` : entry.name;
+        if (entry.isDirectory()) await walk(join(dir, entry.name), depth + 1, relative);
+        else files.push(relative);
+      }
+    };
+    await walk(config.cwd, 1, "");
+    workspaceFileCache = files;
+    return files;
+  };
+
+  /** Open the file menu for an `@partial` token right before the cursor. */
+  const updateFileMenu = async (text: string): Promise<void> => {
+    const generation = ++fileMenuGeneration;
+    if (dialog?.kind === "dialog") return;
+    const cursor = Math.min(prompt.cursor(), text.length);
+    const match = /(^|\s)@([^\s@]*)$/.exec(text.slice(0, cursor));
+    if (!match) {
+      if (dialog?.title === "files") closeDialog();
+      return;
+    }
+    const partial = match[2] ?? "";
+    const at = cursor - partial.length - 1;
+    const files = await workspaceFiles();
+    if (generation !== fileMenuGeneration) return;
+    const matches = files
+      .filter((file) => file.toLowerCase().includes(partial.toLowerCase()))
+      .slice(0, 50);
+    if (matches.length === 0) {
+      if (dialog?.title === "files") closeDialog();
+      return;
+    }
+    openDialog({
+      kind: "slash",
+      title: "files",
+      hints: "↑/↓ move · Enter insert · Esc close",
+      items: matches.map((file) => ({ label: file, value: file })),
+      index: 0,
+      query: partial,
+      queryPrefix: "@",
+      onSelect: (item) => {
+        const current = prompt.text();
+        setComposer(`${current.slice(0, at)}@${item.value} ${current.slice(cursor)}`);
+        prompt.focus();
+      },
+    });
+  };
+
+  // ---- pickers ----------------------------------------------------------
+
+  const selectModel = (id: string): void => {
+    model = id;
+    session.model = id;
+    updateHeader();
+    addInfo(`model → ${id}`);
+    void updateZelcodeConfig({ model: id });
+  };
+
+  const openModelPicker = async (): Promise<void> => {
+    setStatus("loading models…", "accent");
+    try {
+      const models: ModelInfo[] = await client.listModels();
+      modelCache = models;
+      setStatus("ready");
+      if (models.length === 0) {
+        addInfo("the gateway returned no models");
+        return;
+      }
+      const sorted = [...models].sort(
+        (a, b) => Number(b.id === model) - Number(a.id === model) || a.id.localeCompare(b.id),
+      );
+      openDialog({
+        kind: "dialog",
+        title: "Select model",
+        items: sorted.map((m) => ({
+          label: typeof m.name === "string" ? m.name : m.id,
+          description: [
+            m.name ? m.id : "",
+            modelTierLabel(m.id),
+            m.id === model ? "current" : "",
+            m.requires_api_key ? "key required" : "",
+          ].filter(Boolean).join(" · "),
+          value: m.id,
+        })),
+        index: 0,
+        query: "",
+        onSelect: (item) => selectModel(item.value),
+      });
+    } catch (error) {
+      setStatus("ready");
+      addError(`could not list models: ${(error as Error).message}`);
+    }
+  };
+
+  const setAgent = (name: string): void => {
+    const spec = agentSpec(agents, name);
+    if (!spec) {
+      addInfo(`unknown agent: ${name}`);
+      return;
+    }
+    agent = spec.name;
+    if (spec.model) model = spec.model;
+    if (history[0]?.role === "system") {
+      history[0].content = agentSystemPrompt(spec, config.cwd);
+    }
+    updateHeader();
+    addInfo(`agent → ${spec.name}`);
+  };
+
+  const openAgentPicker = (): void => {
+    const list = primaryAgents(agents);
+    openDialog({
+      kind: "dialog",
+      title: "Select agent",
+      items: list.map((spec) => ({
+        label: spec.name,
+        description: `${spec.description}${spec.name === agent ? " · current" : ""}`,
+        value: spec.name,
+      })),
+      index: Math.max(0, list.findIndex((spec) => spec.name === agent)),
+      query: "",
+      onSelect: (item) => setAgent(item.value),
+    });
+  };
+
+  const openThemePicker = (): void => {
+    openDialog({
+      kind: "dialog",
+      title: "Select theme",
+      items: [
+        {
+          label: "dark",
+          description: `warm charcoal · orange accent${config.theme === "dark" ? " · current" : ""}`,
+          value: "dark",
+        },
+        {
+          label: "light",
+          description: `warm paper · deep-orange accent${config.theme === "light" ? " · current" : ""}`,
+          value: "light",
+        },
+      ],
+      index: config.theme === "light" ? 1 : 0,
+      query: "",
+      onSelect: (item) => applyTheme(item.value as ThemeMode),
+    });
+  };
+
+  const openSessionPicker = (): void => {
+    void (async () => {
+      if (busy) {
+        addInfo("wait for the current turn to finish before switching sessions");
+        return;
+      }
+      const sessions = await store.list();
+      if (sessions.length === 0) {
+        addInfo("no saved sessions yet");
+        return;
+      }
+      openDialog({
+        kind: "dialog",
+        title: "Sessions",
+        items: sessions.map((meta) => ({
+          label: meta.title || "(untitled)",
+          description: `${timeAgo(meta.updatedAt)} · ${meta.messages} msgs · ${meta.model}${
+            meta.id === session.id ? " · current" : ""
+          }`,
+          value: meta.id,
+        })),
+        index: 0,
+        query: "",
+        onSelect: (item) => resumeSession(item.value),
+        onDelete: (item) => {
+          void (async () => {
+            await store.remove(item.value);
+            addInfo(`deleted session ${item.label}`);
+            openSessionPicker();
+          })();
+        },
+      });
+    })();
+  };
+
+  const PALETTE_CATEGORY: Record<string, string> = {
+    model: "Model",
+    models: "Model",
+    agent: "Agent",
+    sessions: "Session",
+    new: "Session",
+    rename: "Session",
+    theme: "Appearance",
+    stats: "Usage",
+    compact: "Usage",
+    undo: "Session",
+    redo: "Session",
+    find: "Session",
+    mcp: "Agent",
+    update: "General",
+    menu: "General",
+    fork: "Session",
+    "fork-from": "Session",
+    revert: "Session",
+    diff: "Session",
+    clear: "Input",
+    yolo: "Input",
+    key: "Input",
+    help: "General",
+    quit: "General",
+  };
+
+  /** The command palette: every slash command, grouped and searchable. */
+  const openPalette = (): void => {
+    openDialog({
+      kind: "dialog",
+      title: "Commands",
+      grouped: true,
+      items: allCommands().map((command) => ({
+        label: `/${command.name}`,
+        description: command.description,
+        category: PALETTE_CATEGORY[command.name] ?? "General",
+        value: command.name,
+      })),
+      index: 0,
+      query: "",
+      onSelect: (item) => {
+        void runCommand(item.value, "");
+      },
+    });
+  };
+
+  const showStats = (): void => {
+    addLine("stats", {
+      role: "mutedStrong",
+      attrs: TextAttributes.BOLD,
+      paddingLeft: 3,
+      marginTop: 1,
+    });
+    addRow("session", `${sessionLabel()} · ${session.id}`);
+    addRow("model", modelLabel(model) === model ? model : `${modelLabel(model)} (${model})`);
+    addRow("agent", agent);
+    addRow("messages", `${history.length}`);
+    addRow(
+      "context",
+      stats.context ? `${formatTokens(stats.context)} tokens` : "unknown (gateway sent no usage)",
+    );
+    addRow(
+      "usage",
+      `in ${formatTokens(stats.input)} · out ${formatTokens(stats.output)} · cached ${formatTokens(stats.cached)}`,
+    );
+    addRow("workspace", config.cwd);
+    addLine("", { role: "muted" });
+  };
+
+  // ---- approval ---------------------------------------------------------
+
+  const APPROVAL_OPTIONS = ["Allow once", "Always allow", "Deny"];
+  let approvalIndex = 0;
+  const alwaysAllowed = new Set<string>();
+
+  const renderApproval = (): void => {
+    for (const child of menuBox.getChildren()) menuBox.remove(child);
+    if (!pendingApproval) {
+      menuBox.visible = false;
+      return;
+    }
+    const { request } = pendingApproval;
+    menuBox.add(
+      new TextRenderable(renderer, {
+        content: "Permission",
+        fg: theme.mutedStrong,
+        attributes: TextAttributes.BOLD,
+      }),
+    );
+    menuBox.add(
+      new TextRenderable(renderer, {
+        content: `  ${request.call.function.name}  ${request.description}`,
+        fg: theme.textSecondary,
+        wrapMode: "word",
+      }),
+    );
+    APPROVAL_OPTIONS.forEach((label, index) =>
+      menuBox.add(
+        new TextRenderable(renderer, {
+          content: `${index === approvalIndex ? "› " : "  "}${label}`,
+          fg: index === approvalIndex ? theme.accent : theme.textSecondary,
+          attributes: index === approvalIndex ? TextAttributes.BOLD : TextAttributes.NONE,
+        }),
+      ),
+    );
+    menuBox.add(
+      new TextRenderable(renderer, {
+        content: "y allow · a always allow · n deny · ↑/↓ + Enter",
+        fg: theme.mutedStrong,
+      }),
+    );
+    menuBox.height = "auto";
+    menuBox.visible = true;
+  };
+
+  const settleApproval = (approved: boolean, always = false): void => {
+    if (!pendingApproval) return;
+    const { request, resolve } = pendingApproval;
+    if (always) alwaysAllowed.add(request.call.function.name);
+    pendingApproval = null;
+    renderApproval();
+    addInfo(
+      `${approved ? (always ? "always allowed" : "approved") : "denied"}: ${request.description}`,
+    );
+    resolve(approved);
+    prompt.focus();
+    setStatus(busy ? "working…" : "ready", busy ? "accent" : "mutedStrong");
+  };
+
+  const askApproval = (request: ApprovalRequest): Promise<boolean> =>
+    new Promise((resolve) => {
+      if (dialog) closeDialog();
+      pendingApproval = { request, resolve };
+      approvalIndex = 0;
+      prompt.blur();
+      renderApproval();
+      setStatus(`permission required · ${request.call.function.name}`, "warning");
+    });
+
+  /** Ask once per tool, unless the user chose "always allow" this session. */
+  const approver = async (request: ApprovalRequest): Promise<boolean> =>
+    alwaysAllowed.has(request.call.function.name) ? true : askApproval(request);
+
+  // ---- agent events -----------------------------------------------------
+
+  const noteUsage = (usage: Usage): void => {
+    const prompt = usage.prompt_tokens ?? 0;
+    const completion = usage.completion_tokens ?? 0;
+    stats.input += prompt;
+    stats.output += completion;
+    stats.cached += usage.prompt_tokens_details?.cached_tokens ?? 0;
+    stats.context = prompt + completion;
+    updateStatsText();
+  };
+
+  const onAgentEvent = (event: AgentEvent): void => {
+    switch (event.type) {
+      case "reasoning_delta": {
+        if (!reasoningEntry) {
+          reasoningEntry = addLine("", {
+            role: "mutedStrong",
+            attrs: TextAttributes.ITALIC,
+            paddingLeft: 3,
+          });
+          reasoningText = "";
+        }
+        reasoningText += event.text;
+        reasoningEntry.content = reasoningText;
+        break;
+      }
+      case "assistant_delta": {
+        if (!streamEntry) {
+          streamEntry = addLine("", { role: "assistant", paddingLeft: 3 });
+          streamText = "";
+        }
+        streamText += event.text;
+        streamEntry.content = streamText;
+        break;
+      }
+      case "assistant_done":
+        streamEntry = null;
+        reasoningEntry = null;
+        streamText = "";
+        reasoningText = "";
+        break;
+      case "tool_start":
+        addLine(`${toolIcon(event.call.function.name)} ${event.description}`, {
+          role: "tool",
+          paddingLeft: 3,
+        });
+        break;
+      case "tool_end": {
+        const role: ColorRole = event.ok ? "muted" : "danger";
+        const body = preview(event.ok ? event.output : `failed: ${event.output}`);
+        addLine(body, { role, paddingLeft: 5, marginBottom: 1 });
+        break;
+      }
+      case "usage":
+        noteUsage(event.usage);
+        break;
+      case "compacted":
+        addInfo(`auto-compacted · ~${formatTokens(event.before)} → ~${formatTokens(event.after)} tokens`);
+        break;
+      case "turn_done":
+        addTurnFooter();
+        break;
+      case "aborted":
+        addInfo("interrupted");
+        turnStartedAt = 0;
+        break;
+      case "error":
+        addError(event.message);
+        turnStartedAt = 0;
+        break;
+      case "tool_approval":
+        break;
+    }
+    for (const handler of pluginEventHandlers) {
+      try {
+        handler(event);
+      } catch {
+        // A plugin must not break the turn.
+      }
+    }
+  };
+
+  // ---- turn -------------------------------------------------------------
+
+  const submit = async (text: string): Promise<void> => {
+    if (busy) {
+      setStatus("still working… wait or press Ctrl+C", "warning");
+      return;
+    }
+    if (text.startsWith("/")) {
+      const [command, ...rest] = text.slice(1).split(/\s+/);
+      await runCommand(command ?? "", rest.join(" "));
+      return;
+    }
+    undoStack.push(structuredClone(history));
+    redoStack.length = 0;
+    if (!session.title) session.title = text.slice(0, 60);
+    updateHeader();
+    busy = true;
+    addUserMessage(text);
+    syncWatermark();
+    turnStartedAt = Date.now();
+    aborter = new AbortController();
+    setStatus("working…", "accent");
+    try {
+      const spec = agentSpec(agents, agent);
+      await runTurn(history, text, {
+        client,
+        model,
+        cwd: config.cwd,
+        agent,
+        tools: spec?.tools,
+        permission: { ...config.permission, ...spec?.permission },
+        autoCompact: config.autoCompact,
+        smallModel: config.smallModel,
+        approver: yolo ? async () => true : approver,
+        onEvent: onAgentEvent,
+        signal: aborter.signal,
+        maxSteps: config.maxSteps,
+      });
+    } catch (error) {
+      addError((error as Error).message);
+    } finally {
+      busy = false;
+      aborter = null;
+      await persist();
+      syncWatermark();
+      if (!pendingApproval) setStatus("ready");
+    }
+  };
+
+  const runCommand = async (command: string, argument: string): Promise<void> => {
+    switch (command) {
+      case "help":
+        openPalette();
+        break;
+      case "model":
+        if (argument) selectModel(argument);
+        else await openModelPicker();
+        break;
+      case "models":
+        await openModelPicker();
+        break;
+      case "agent":
+        openAgentPicker();
+        break;
+      case "theme":
+        openThemePicker();
+        break;
+      case "stats":
+        showStats();
+        break;
+      case "compact":
+        await compactHistory();
+        break;
+      case "undo":
+        undoMessage();
+        break;
+      case "redo":
+        redoMessage();
+        break;
+      case "find":
+        openFind(argument);
+        break;
+      case "fork":
+        forkSession();
+        break;
+      case "fork-from":
+        openMessagePicker("fork");
+        break;
+      case "revert":
+        openMessagePicker("revert");
+        break;
+      case "diff":
+        await showDiff();
+        break;
+      case "menu":
+        openSidebar();
+        break;
+      case "update": {
+        setStatus("checking for updates…", "accent");
+        const result = await update(argument === "check");
+        setStatus("ready");
+        if (result.message.startsWith("already up to date")) {
+          addLine(result.message, { role: "muted", paddingLeft: 3, marginBottom: 1 });
+        } else if (result.updated) {
+          addLine(result.message, { role: "success", paddingLeft: 3, marginBottom: 1 });
+        } else {
+          addInfo(result.message);
+        }
+        break;
+      }
+      case "mcp":
+        if (mcpConnections.length === 0) {
+          addInfo("no MCP servers connected · add mcpServers to $ZELCODE_HOME/config.json");
+        } else {
+          addInfo(
+            mcpConnections
+              .map((server) => `${server.name}: ${server.tools.join(", ") || "(no tools)"}`)
+              .join("\n"),
+          );
+        }
+        break;
+      case "sessions":
+        openSessionPicker();
+        break;
+      case "new":
+        if (busy) {
+          addInfo("wait for the current turn to finish");
+        } else {
+          await persist();
+          startNewSession();
+        }
+        break;
+      case "rename":
+        if (argument) {
+          session.title = argument;
+          updateHeader();
+          addInfo(`session renamed to ${argument}`);
+        } else {
+          addInfo(`session name: ${sessionLabel()}`);
+        }
+        break;
+      case "clear":
+        history.length = 1;
+        clearTranscript();
+            break;
+      case "yolo":
+        yolo = !yolo;
+        addInfo(`auto-approval ${yolo ? "on" : "off"}`);
+        break;
+      case "key":
+        if (argument) {
+          client.apiKey = argument;
+          void saveApiKey(argument);
+          addInfo("API key saved");
+        } else {
+          addInfo(client.apiKey ? "an API key is set" : "no API key (keyless models use a placeholder)");
+        }
+        break;
+      case "quit":
+      case "exit":
+        shutdown();
+        break;
+      default: {
+        const runner = pluginRunners.get(command);
+        if (runner) {
+          await runner.run(pluginCtx());
+          break;
+        }
+        addInfo(`unknown command: /${command || "?"} · try /help`);
+      }
+    }
+  };
+
+  // ---- lifecycle --------------------------------------------------------
+
+  let shuttingDown = false;
+  const shutdown = (): void => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    aborter?.abort();
+    if (watermarkTimer) clearInterval(watermarkTimer);
+    closeMcp?.();
+    void persist().finally(() => {
+      renderer.destroy();
+      setTimeout(() => process.exit(0), 20);
+    });
+  };
+
+  const isPrintable = (key: KeyEvent): boolean =>
+    !key.ctrl &&
+    !key.meta &&
+    key.sequence.length === 1 &&
+    key.sequence >= " " &&
+    key.eventType === "press";
+
+  /** Step through the catalogue (F2 / Shift+F2), fetching it once if needed. */
+  const cycleModel = async (delta: number): Promise<void> => {
+    if (modelCache.length === 0) {
+      try {
+        modelCache = await client.listModels();
+      } catch (error) {
+        addError(`could not list models: ${(error as Error).message}`);
+        return;
+      }
+    }
+    const ids = [...new Set(modelCache.map((m) => m.id))].sort();
+    if (ids.length === 0) return;
+    const current = ids.indexOf(model);
+    selectModel(ids[(current + delta + ids.length) % ids.length]!);
+  };
+
+  const copyLastAnswer = (): void => {
+    const text = [...history].reverse().find((m) => m.role === "assistant" && m.content)?.content;
+    if (!text) {
+      addInfo("nothing to copy yet");
+      return;
+    }
+    renderer.copyToClipboardOSC52(text);
+    addInfo("copied the last answer");
+  };
+
+  // ---- session editing --------------------------------------------------
+
+  const restoreHistory = (next: ChatMessage[]): void => {
+    history = next;
+    session.history = history;
+    clearTranscript();
+    renderHistory();
+    void persist(true);
+  };
+
+  const undoMessage = (): void => {
+    if (busy) {
+      addInfo("wait for the current turn to finish");
+      return;
+    }
+    const previous = undoStack.pop();
+    if (!previous) {
+      addInfo("nothing to undo");
+      return;
+    }
+    redoStack.push(structuredClone(history));
+    const lastUser = [...history].reverse().find((m) => m.role === "user" && m.content);
+    restoreHistory(previous);
+    if (lastUser?.content) {
+      setComposer(lastUser.content);
+      prompt.focus();
+    }
+    addInfo("undid the last message");
+  };
+
+  const redoMessage = (): void => {
+    if (busy) {
+      addInfo("wait for the current turn to finish");
+      return;
+    }
+    const next = redoStack.pop();
+    if (!next) {
+      addInfo("nothing to redo");
+      return;
+    }
+    undoStack.push(structuredClone(history));
+    restoreHistory(next);
+    addInfo("redid the last message");
+  };
+
+  const jumpTo = (index: number): void => {
+    const entry = findable[index];
+    if (entry) transcript.scrollTo(entry.el.y);
+  };
+
+  /** Search the rendered transcript; moving the cursor jumps to the match. */
+  const openFind = (initial = ""): void => {
+    const build = (query: string): DialogItem[] => {
+      const q = query.trim().toLowerCase();
+      if (!q) return [];
+      const items: DialogItem[] = [];
+      findable.forEach((entry, index) => {
+        const text = entry.text.replace(/\s+/g, " ").trim();
+        const at = text.toLowerCase().indexOf(q);
+        if (at < 0) return;
+        const start = Math.max(0, at - 24);
+        items.push({
+          label: `${start > 0 ? "…" : ""}${text.slice(start, start + 100)}`,
+          description: `match ${items.length + 1}`,
+          value: String(index),
+        });
+      });
+      return items.slice(0, 100);
+    };
+    openDialog({
+      kind: "dialog",
+      title: "Find",
+      items: build(initial),
+      index: 0,
+      query: initial,
+      onQueryChange: (query, state) => {
+        state.items = build(query);
+      },
+      onHighlight: (item) => {
+        if (item) jumpTo(Number(item.value));
+      },
+      onSelect: (item) => jumpTo(Number(item.value)),
+    });
+  };
+
+  /** Replace the conversation with a model-written summary of it. */
+  const compactHistory = async (): Promise<void> => {
+    if (busy) {
+      addInfo("wait for the current turn to finish");
+      return;
+    }
+    if (history.length < 3) {
+      addInfo("nothing to compact yet");
+      return;
+    }
+    busy = true;
+    aborter = new AbortController();
+    const signal = aborter.signal;
+    setStatus("compacting…", "accent");
+    const snapshot = structuredClone(history);
+    try {
+      const result = await compactMessages(client, config.smallModel ?? model, history, signal);
+      if (!result) throw new Error("the model returned an empty summary");
+      undoStack.push(snapshot);
+      redoStack.length = 0;
+      session.history = history;
+      clearTranscript();
+      renderHistory();
+      addInfo(
+        `compacted · ~${formatTokens(result.before)} → ~${formatTokens(result.after)} tokens`,
+      );
+      await persist(true);
+    } catch (error) {
+      if (signal.aborted) addInfo("compaction cancelled");
+      else addError(`compaction failed: ${(error as Error).message}`);
+    } finally {
+      busy = false;
+      aborter = null;
+      setStatus("ready");
+    }
+  };
+
+  const openMessagePicker = (action: "revert" | "fork"): void => {
+    if (busy) {
+      addInfo("wait for the current turn to finish");
+      return;
+    }
+    const items = history.flatMap((message, index) =>
+      message.role === "user" && message.content
+        ? [
+            {
+              label: message.content.replace(/\s+/g, " ").slice(0, 80),
+              description: `#${index}`,
+              value: String(index),
+            },
+          ]
+        : [],
+    );
+    if (items.length === 0) {
+      addInfo("no user messages yet");
+      return;
+    }
+    openDialog({
+      kind: "dialog",
+      title: action === "revert" ? "Revert to before message" : "Fork from before message",
+      items,
+      index: items.length - 1,
+      query: "",
+      onSelect: (item) => {
+        const index = Number(item.value);
+        if (action === "revert") revertTo(index);
+        else forkFrom(index);
+      },
+    });
+  };
+
+  const revertTo = (index: number): void => {
+    undoStack.push(structuredClone(history));
+    redoStack.length = 0;
+    const text = history[index]?.content ?? "";
+    history = history.slice(0, index);
+    session.history = history;
+    clearTranscript();
+    renderHistory();
+    if (text) {
+      setComposer(text);
+      prompt.focus();
+    }
+    addInfo(`reverted to before message #${index}`);
+    void persist(true);
+  };
+
+  const forkFrom = (index: number): void => {
+    const text = history[index]?.content ?? "";
+    const forked = store.create({ model, cwd: config.cwd });
+    forked.title = `${session.title || "session"} (fork)`;
+    forked.history = structuredClone(history.slice(0, index));
+    forked.stats = { ...stats };
+    void (async () => {
+      await store.save(forked);
+      session = forked;
+      history = forked.history;
+      clearTranscript();
+      updateHeader();
+      renderHistory();
+      syncWatermark();
+      addInfo(`forked into ${session.id.slice(0, 8)}`);
+      if (text) {
+        setComposer(text);
+        prompt.focus();
+      }
+    })();
+  };
+
+  /** Render the workspace's unstaged git diff with per-line colors. */
+  const showDiff = async (): Promise<void> => {
+    const proc = Bun.spawn(["git", "-C", config.cwd, "diff", "--no-color"], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [output, error, code] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    if (code !== 0) {
+      addError(`git diff failed: ${error.trim() || `exit code ${code}`}`);
+      return;
+    }
+    if (!output.trim()) {
+      addInfo("no changes in the workspace");
+      return;
+    }
+    const max = 300;
+    const lines = output.trimEnd().split("\n");
+    for (const line of lines.slice(0, max)) {
+      let role: ColorRole = "textSecondary";
+      if (line.startsWith("+++") || line.startsWith("---") || line.startsWith("diff ") || line.startsWith("index ")) {
+        role = "mutedStrong";
+      } else if (line.startsWith("@@")) {
+        role = "accent";
+      } else if (line.startsWith("+")) {
+        role = "success";
+      } else if (line.startsWith("-")) {
+        role = "danger";
+      }
+      addLine(line, { role, paddingLeft: 3 });
+    }
+    if (lines.length > max) addInfo(`… diff truncated (${lines.length - max} more lines)`);
+  };
+
+  const forkSession = (): void => {
+    if (busy) {
+      addInfo("wait for the current turn to finish");
+      return;
+    }
+    const forked = store.create({ model, cwd: config.cwd });
+    forked.title = session.title ? `${session.title} (fork)` : "";
+    forked.history = structuredClone(history);
+    forked.stats = { ...stats };
+    void (async () => {
+      await store.save(forked);
+      session = forked;
+      history = forked.history;
+      clearTranscript();
+      updateHeader();
+      renderHistory();
+      syncWatermark();
+      addInfo(`forked into ${session.id.slice(0, 8)}`);
+    })();
+  };
+
+  // ---- sidebar ----------------------------------------------------------
+
+  interface SidebarItem {
+    label: string;
+    run: () => void;
+  }
+
+  const sidebarItems: SidebarItem[] = [
+    { label: "New chat", run: () => startNewSession() },
+    { label: "Sessions", run: () => openSessionPicker() },
+    {
+      label: "Models",
+      run: () => {
+        void openModelPicker();
+      },
+    },
+    { label: "Agents", run: openAgentPicker },
+    { label: "Theme", run: openThemePicker },
+    { label: "Stats", run: showStats },
+    { label: "Quit", run: shutdown },
+  ];
+
+  const renderSidebar = (): void => {
+    for (const child of sidebar.getChildren()) sidebar.remove(child);
+    sidebar.backgroundColor = theme.surface;
+    sidebar.borderColor = theme.border;
+    sidebar.visible = sidebarOpen;
+    if (!sidebarOpen) return;
+    sidebar.add(
+      new TextRenderable(renderer, {
+        content: "menu",
+        fg: theme.mutedStrong,
+        attributes: TextAttributes.BOLD,
+        marginBottom: 1,
+      }),
+    );
+    sidebarItems.forEach((item, index) => {
+      const selected = index === sidebarIndex;
+      sidebar.add(
+        new TextRenderable(renderer, {
+          content: `${selected ? "› " : "  "}${item.label}`,
+          fg: selected ? theme.accent : theme.textSecondary,
+          attributes: selected ? TextAttributes.BOLD : TextAttributes.NONE,
+        }),
+      );
+    });
+    sidebar.add(
+      new TextRenderable(renderer, {
+        content: "ctrl+z / esc close",
+        fg: theme.mutedStrong,
+        marginTop: 1,
+      }),
+    );
+  };
+
+  const openSidebar = (): void => {
+    if (sidebarOpen) return;
+    sidebarOpen = true;
+    sidebarIndex = 0;
+    prompt.blur();
+    // The watermark would peek out half-covered beside the panel.
+    syncWatermark();
+    renderSidebar();
+  };
+
+  const closeSidebar = (): void => {
+    if (!sidebarOpen) return;
+    sidebarOpen = false;
+    renderSidebar();
+    syncWatermark();
+    prompt.focus();
+  };
+
+  const chooseSidebar = (): void => {
+    const item = sidebarItems[sidebarIndex];
+    closeSidebar();
+    item?.run();
+  };
+
+  const leaderActions: Record<string, () => void> = {
+    p: openPalette,
+    h: openPalette,
+    m: () => {
+      void openModelPicker();
+    },
+    a: openAgentPicker,
+    l: openSessionPicker,
+    s: showStats,
+    t: openThemePicker,
+    n: () => {
+      void runCommand("new", "");
+    },
+    y: copyLastAnswer,
+    c: () => {
+      void compactHistory();
+    },
+    u: undoMessage,
+    r: redoMessage,
+    f: () => openFind(),
+    q: shutdown,
+  };
+
+  /** Does `key` match the configured leader, e.g. "ctrl+x"? */
+  const matchesLeader = (key: KeyEvent): boolean => {
+    const parts = config.leader.toLowerCase().split("+");
+    const name = parts.at(-1);
+    if (key.name !== name) return false;
+    if (key.ctrl !== parts.includes("ctrl")) return false;
+    if (key.shift !== parts.includes("shift")) return false;
+    const wantsAlt = parts.includes("alt") || parts.includes("meta");
+    return wantsAlt ? key.meta || key.option : !key.meta && !key.option;
+  };
+
+  const onKey = (key: KeyEvent): void => {
+    // Ctrl+C always works, whatever overlay is open.
+    if (key.ctrl && key.name === "c") {
+      key.preventDefault();
+      if (busy) {
+        aborter?.abort();
+        setStatus("interrupting…", "warning");
+      } else {
+        shutdown();
+      }
+      return;
+    }
+    if (key.ctrl && key.name === "z" && !pendingApproval) {
+      key.preventDefault();
+      if (dialog) closeDialog();
+      if (sidebarOpen) closeSidebar();
+      else openSidebar();
+      return;
+    }
+    if (sidebarOpen) {
+      if (key.name === "up" || key.name === "down") {
+        key.preventDefault();
+        sidebarIndex =
+          (sidebarIndex + (key.name === "up" ? -1 : 1) + sidebarItems.length) % sidebarItems.length;
+        renderSidebar();
+      } else if (key.name === "return" || key.name === "linefeed") {
+        key.preventDefault();
+        chooseSidebar();
+      } else if (key.name === "escape") {
+        key.preventDefault();
+        closeSidebar();
+      }
+      return;
+    }
+    if (pendingApproval) {
+      if (key.name === "up" || key.name === "down") {
+        key.preventDefault();
+        approvalIndex = (approvalIndex + (key.name === "up" ? -1 : 1) + 3) % 3;
+        renderApproval();
+      } else if (key.name === "return" || key.name === "linefeed") {
+        key.preventDefault();
+        settleApproval(approvalIndex !== 2, approvalIndex === 1);
+      } else if (key.name === "y") {
+        key.preventDefault();
+        settleApproval(true);
+      } else if (key.name === "a") {
+        key.preventDefault();
+        settleApproval(true, true);
+      } else if (key.name === "n" || key.name === "escape") {
+        key.preventDefault();
+        settleApproval(false);
+      }
+      return;
+    }
+    // Ctrl+X is the leader: the next key names an action.
+    if (leaderPending) {
+      leaderPending = false;
+      key.preventDefault();
+      setStatus("ready");
+      if (key.name !== "escape") leaderActions[key.name]?.();
+      return;
+    }
+    if (matchesLeader(key)) {
+      key.preventDefault();
+      leaderPending = true;
+      setStatus(
+        `${config.leader}: p palette · m model · a agent · l sessions · s status · t theme · f find · c compact · u undo · r redo · q quit`,
+        "accent",
+      );
+      return;
+    }
+    if (dialog) {
+      const items = filteredItems(dialog);
+      if (key.name === "up") {
+        key.preventDefault();
+        moveDialog(-1);
+      } else if (key.name === "down") {
+        key.preventDefault();
+        moveDialog(1);
+      } else if (key.name === "return" || key.name === "linefeed" || key.name === "tab") {
+        key.preventDefault();
+        chooseDialog();
+      } else if (key.name === "escape") {
+        key.preventDefault();
+        closeDialog();
+      } else if (dialog.kind === "dialog") {
+        if (key.name === "backspace") {
+          key.preventDefault();
+          setDialogQuery(dialog.query.slice(0, -1));
+        } else if (key.ctrl && key.name === "d" && dialog.onDelete) {
+          key.preventDefault();
+          const item = items[dialog.index];
+          if (item) dialog.onDelete(item);
+        } else if (isPrintable(key)) {
+          key.preventDefault();
+          setDialogQuery(dialog.query + key.sequence);
+        }
+      }
+      return;
+    }
+    for (const binding of pluginKeys) {
+      if (matchesBinding(key, binding.key)) {
+        key.preventDefault();
+        void binding.run(pluginCtx());
+        return;
+      }
+    }
+    // Composer history: ↑ from an empty draft, ↓ walks forward again.
+    if (key.name === "up" && prompt.historyUp()) {
+      key.preventDefault();
+      return;
+    }
+    if (key.name === "down" && prompt.historyDown()) {
+      key.preventDefault();
+      return;
+    }
+    // Single-key actions with their default bindings.
+    if (key.ctrl && key.name === "p") {
+      key.preventDefault();
+      openPalette();
+      return;
+    }
+    if (key.ctrl && key.name === "o") {
+      key.preventDefault();
+      openSessionPicker();
+      return;
+    }
+    if (key.ctrl && key.name === "r") {
+      key.preventDefault();
+      setComposer("/rename ");
+      prompt.focus();
+      return;
+    }
+    if (key.name === "f2") {
+      key.preventDefault();
+      void cycleModel(key.shift ? -1 : 1);
+      return;
+    }
+    if (key.name === "pageup" || key.name === "pagedown") {
+      key.preventDefault();
+      const page = Math.max(5, Math.floor(renderer.height / 2));
+      transcript.scrollBy(key.name === "pageup" ? -page : page);
+      return;
+    }
+    if (key.name === "escape" && busy) {
+      key.preventDefault();
+      aborter?.abort();
+      setStatus("interrupting…", "warning");
+      return;
+    }
+    if (key.ctrl && key.name === "d" && composerText() === "") {
+      key.preventDefault();
+      shutdown();
+      return;
+    }
+    if (key.name === "tab" && key.shift) {
+      key.preventDefault();
+      const list = primaryAgents(agents);
+      const index = list.findIndex((spec) => spec.name === agent);
+      const next = list[(index + 1) % list.length];
+      if (next) setAgent(next.name);
+    }
+  };
+  renderer.keyInput.on("keypress", onKey);
+
+  if (Object.keys(config.mcpServers).length > 0) {
+    setStatus("connecting MCP servers…", "accent");
+    const mcp = await connectMcpServers(config.mcpServers, (level, message) => {
+      if (level === "info") addInfo(message);
+      else addError(message);
+    });
+    mcpConnections.push(...mcp.connections);
+    closeMcp = mcp.close;
+    setStatus("ready");
+  }
+
+  {
+    // The logo plugin is mandatory and loads last, so user art overrides it.
+    const plugins = await loadPlugins(
+      [...config.plugins, builtinPluginPath("zelcode")],
+      zelcodeHome(),
+      (level, message) => {
+        // A successful load stays quiet; only failures need a line in the chat.
+        if (level === "error") addError(message);
+      },
+    );
+    registerPluginTools(plugins);
+    const promptCustom: { placeholder?: string; height?: number } = {};
+    const themeOverrides: { dark?: Partial<Theme>; light?: Partial<Theme> } = {};
+    for (const { plugin } of plugins) {
+      if (plugin.theme) {
+        themeOverrides.dark = { ...themeOverrides.dark, ...plugin.theme.dark };
+        themeOverrides.light = { ...themeOverrides.light, ...plugin.theme.light };
+      }
+      pluginHeader ??= plugin.header;
+      pluginStatus ??= plugin.status;
+      for (const binding of plugin.keys ?? []) pluginKeys.push(binding);
+      if (plugin.onEvent) pluginEventHandlers.push(plugin.onEvent);
+      if (plugin.prompt) {
+        promptCustom.placeholder ??= plugin.prompt.placeholder;
+        promptCustom.height ??= plugin.prompt.height;
+      }
+      pluginWatermark ??= plugin.watermark;
+      if (pluginWatermarkFrames.length === 0 && plugin.watermarkFrames) {
+        pluginWatermarkFrames = plugin.watermarkFrames(renderer.width);
+        pluginWatermarkFps = plugin.watermarkFps ?? pluginWatermarkFps;
+      }
+      for (const command of plugin.commands ?? []) {
+        pluginCommands.push({ name: command.name, description: command.description });
+        pluginRunners.set(command.name, command);
+      }
+    }
+    if (promptCustom.placeholder) prompt.setPlaceholder(promptCustom.placeholder);
+    if (promptCustom.height) prompt.setHeight(promptCustom.height);
+    setThemeOverrides(themeOverrides);
+    setTheme(config.theme);
+    repaint();
+  }
+
+  if (config.autoUpdate) {
+    // Off the critical path: the chat is usable while the checkout updates.
+    void (async () => {
+      const result = await update(false);
+      if (result.updated) {
+        addLine(result.message, { role: "success", paddingLeft: 3, marginBottom: 1 });
+      } else if (!result.message.startsWith("already up to date")) {
+        addInfo(result.message);
+      }
+    })();
+  }
+
+  setStatus("ready");
+  updateHeader();
+  updateStatsText();
+  showWatermark();
+  syncWatermark();
+  prompt.focus();
+  await new Promise<void>(() => {
+    // The renderer keeps the process alive; shutdown() exits it.
+  });
+}
