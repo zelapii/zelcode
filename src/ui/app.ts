@@ -512,8 +512,18 @@ export async function runTui(config: Config): Promise<void> {
   };
 
   const toolIcon = (name: string): string =>
-    ({ bash: "$", read_file: "→", write_file: "←", edit_file: "±", list_files: "≡", task: "◈" })[name] ??
-    "⏺";
+    ({
+      bash: "$",
+      read_file: "→",
+      write_file: "←",
+      edit_file: "±",
+      multiedit: "≠",
+      list_files: "≡",
+      glob: "◌",
+      grep: "⌕",
+      webfetch: "↯",
+      task: "◈",
+    })[name] ?? "⏺";
 
   const addInfo = (text: string): void => {
     addLine(text, {

@@ -276,12 +276,215 @@ const taskTool: Tool = {
   },
 };
 
+
+const globTool: Tool = {
+  name: "glob",
+  readOnly: true,
+  definition: {
+    type: "function",
+    function: {
+      name: "glob",
+      description:
+        'Find files by glob pattern, e.g. "**/*.ts" or "src/**/*.{ts,tsx}". Returns up to 200 paths.',
+      parameters: {
+        type: "object",
+        properties: {
+          pattern: { type: "string", description: "Glob pattern to match files against." },
+          path: { type: "string", description: "Directory to search from (default: workspace root)." },
+        },
+        required: ["pattern"],
+      },
+    },
+  },
+  async execute(args, ctx) {
+    const pattern = str(args, "pattern");
+    const root = safePath(ctx.cwd, str(args, "path", "."));
+    const glob = new Bun.Glob(pattern);
+    const files: string[] = [];
+    for await (const file of glob.scan({ cwd: root, onlyFiles: true, dot: false })) {
+      if (file.split("/").some((part) => part === "node_modules" || part === ".git")) continue;
+      files.push(relative(ctx.cwd, resolve(root, file)));
+      if (files.length >= 200) break;
+    }
+    files.sort();
+    return { ok: true, output: files.length ? files.join("\n") : "no files match" };
+  },
+};
+
+const grepTool: Tool = {
+  name: "grep",
+  readOnly: true,
+  definition: {
+    type: "function",
+    function: {
+      name: "grep",
+      description:
+        "Search file contents with a regular expression. Returns matching lines as path:line: text (up to 200).",
+      parameters: {
+        type: "object",
+        properties: {
+          pattern: { type: "string", description: "Regular expression to search for." },
+          path: { type: "string", description: "File or directory to search (default: workspace root)." },
+          include: { type: "string", description: 'Only search files matching this glob, e.g. "*.ts".' },
+          ignore_case: { type: "boolean", description: "Case-insensitive match." },
+        },
+        required: ["pattern"],
+      },
+    },
+  },
+  async execute(args, ctx) {
+    const source = str(args, "pattern");
+    let regex: RegExp;
+    try {
+      regex = new RegExp(source, args.ignore_case === true ? "i" : undefined);
+    } catch (error) {
+      throw new Error(`invalid regular expression: ${(error as Error).message}`);
+    }
+    const root = safePath(ctx.cwd, str(args, "path", "."));
+    const include = typeof args.include === "string" ? new Bun.Glob(args.include) : undefined;
+    const matches: string[] = [];
+    const MAX_MATCHES = 200;
+    const MAX_FILE_BYTES = 1_000_000;
+
+    const searchFile = async (file: string): Promise<void> => {
+      const info = await stat(file).catch(() => undefined);
+      if (!info?.isFile() || info.size > MAX_FILE_BYTES) return;
+      const shown = relative(ctx.cwd, file) || file;
+      if (include && !include.match(shown) && !include.match(file.split("/").pop() ?? "")) return;
+      const text = await readFile(file, "utf8").catch(() => undefined);
+      if (text === undefined || text.includes("\u0000")) return;
+      text.split("\n").forEach((line, index) => {
+        if (matches.length >= MAX_MATCHES) return;
+        if (!regex.test(line)) return;
+        matches.push(`${shown}:${index + 1}: ${line.trim().slice(0, 300)}`);
+      });
+    };
+
+    const info = await stat(root);
+    if (info.isFile()) {
+      await searchFile(root);
+    } else {
+      const walk = async (dir: string): Promise<void> => {
+        if (matches.length >= MAX_MATCHES) return;
+        const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+        for (const entry of entries) {
+          if (matches.length >= MAX_MATCHES) return;
+          if (entry.name === ".git" || entry.name === "node_modules") continue;
+          const full = resolve(dir, entry.name);
+          if (entry.isDirectory()) await walk(full);
+          else await searchFile(full);
+        }
+      };
+      await walk(root);
+    }
+    return { ok: true, output: matches.length ? matches.join("\n") : "no matches" };
+  },
+};
+
+const multiEditTool: Tool = {
+  name: "multiedit",
+  readOnly: false,
+  definition: {
+    type: "function",
+    function: {
+      name: "multiedit",
+      description:
+        "Apply several exact-string replacements to one file in order. The file is written only if every edit succeeds.",
+      parameters: {
+        type: "object",
+        properties: {
+          path: { type: "string", description: "File path relative to the workspace." },
+          edits: {
+            type: "array",
+            description: "Edits applied in order.",
+            items: {
+              type: "object",
+              properties: {
+                old_string: { type: "string" },
+                new_string: { type: "string" },
+                replace_all: { type: "boolean" },
+              },
+              required: ["old_string", "new_string"],
+            },
+          },
+        },
+        required: ["path", "edits"],
+      },
+    },
+  },
+  async execute(args, ctx) {
+    const path = safePath(ctx.cwd, str(args, "path"));
+    const edits = args.edits;
+    if (!Array.isArray(edits) || edits.length === 0) {
+      throw new Error('"edits" must be a non-empty array');
+    }
+    let text = await readFile(path, "utf8");
+    edits.forEach((raw, index) => {
+      if (typeof raw !== "object" || raw === null) throw new Error(`edit ${index + 1} is not an object`);
+      const edit = raw as Record<string, unknown>;
+      const oldString = str(edit, "old_string");
+      const newString = str(edit, "new_string");
+      const count = text.split(oldString).length - 1;
+      if (count === 0) throw new Error(`edit ${index + 1}: old_string was not found`);
+      if (count > 1 && edit.replace_all !== true) {
+        throw new Error(`edit ${index + 1}: old_string appears ${count} times`);
+      }
+      text = edit.replace_all === true ? text.split(oldString).join(newString) : text.replace(oldString, newString);
+    });
+    await writeFile(path, text, "utf8");
+    return { ok: true, output: `applied ${edits.length} edit(s) to ${relative(ctx.cwd, path)}` };
+  },
+};
+
+const webFetchTool: Tool = {
+  name: "webfetch",
+  readOnly: false,
+  definition: {
+    type: "function",
+    function: {
+      name: "webfetch",
+      description: "Fetch a URL over HTTP(S) and return its body as text (up to 50 KB).",
+      parameters: {
+        type: "object",
+        properties: {
+          url: { type: "string", description: "The http:// or https:// URL to fetch." },
+        },
+        required: ["url"],
+      },
+    },
+  },
+  async execute(args, ctx) {
+    const url = str(args, "url");
+    if (!/^https?:\/\//i.test(url)) throw new Error("url must start with http:// or https://");
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 30_000);
+    const onAbort = (): void => controller.abort();
+    ctx.signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      const response = await fetch(url, {
+        signal: controller.signal,
+        headers: { "user-agent": "zelcode/0.1", accept: "text/html,application/json,text/plain,*/*" },
+      });
+      const body = await response.text();
+      const clipped = body.length > 50_000 ? `${body.slice(0, 50_000)}\n…[truncated]` : body;
+      return { ok: response.ok, output: `HTTP ${response.status} ${response.statusText}\n${clipped}` };
+    } finally {
+      clearTimeout(timer);
+      ctx.signal?.removeEventListener("abort", onAbort);
+    }
+  },
+};
+
 const BUILTIN_TOOLS: Tool[] = [
   bashTool,
   readFileTool,
   writeFileTool,
   editFileTool,
   listFilesTool,
+  globTool,
+  grepTool,
+  multiEditTool,
+  webFetchTool,
   taskTool,
 ];
 
@@ -324,7 +527,10 @@ function taskDefinition(subagents: string[]): ToolDefinition {
 
 export function permissionCategory(name: string): string {
   if (name === "bash" || name === "powershell") return "bash";
-  if (name === "write_file" || name === "edit_file" || name === "apply_patch") return "edit";
+  if (name === "write_file" || name === "edit_file" || name === "multiedit" || name === "apply_patch") {
+    return "edit";
+  }
+  if (name === "webfetch") return "webfetch";
   if (name === "task") return "task";
   if (name.includes("__")) return "mcp";
   return "read";

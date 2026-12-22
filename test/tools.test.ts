@@ -87,3 +87,68 @@ describe("dispatch", () => {
     expect(malformed.output).toContain("invalid arguments");
   });
 });
+
+describe("search and edit tools", () => {
+  test("glob finds files by pattern under a path", async () => {
+    await run("write_file", { path: "g/a.ts", content: "x" });
+    await run("write_file", { path: "g/nested/b.ts", content: "y" });
+    await run("write_file", { path: "g/nested/c.md", content: "z" });
+    await run("write_file", { path: "g/node_modules/skip.ts", content: "no" });
+    const result = await run("glob", { pattern: "**/*.ts", path: "g" });
+    expect(result.output.split("\n").sort()).toEqual(["g/a.ts", "g/nested/b.ts"]);
+    const none = await run("glob", { pattern: "**/*.rs", path: "g" });
+    expect(none.output).toBe("no files match");
+  });
+
+  test("grep reports path, line number and text", async () => {
+    await run("write_file", { path: "search/a.txt", content: "hello\nworld\nhello again\n" });
+    await run("write_file", { path: "search/b.md", content: "nothing\n" });
+    const result = await run("grep", { pattern: "hello", path: "search" });
+    expect(result.output).toBe("search/a.txt:1: hello\nsearch/a.txt:3: hello again");
+    const scoped = await run("grep", { pattern: "hello", path: "search", include: "*.md" });
+    expect(scoped.output).toBe("no matches");
+    const invalid = await run("grep", { pattern: "(", path: "search" });
+    expect(invalid.ok).toBe(false);
+    expect(invalid.output).toContain("invalid regular expression");
+  });
+
+  test("multiedit applies every edit or none", async () => {
+    await run("write_file", { path: "multi.txt", content: "a b c" });
+    const ok = await run("multiedit", {
+      path: "multi.txt",
+      edits: [
+        { old_string: "a", new_string: "x" },
+        { old_string: "c", new_string: "z" },
+      ],
+    });
+    expect(ok.ok).toBe(true);
+    expect((await run("read_file", { path: "multi.txt" })).output).toBe("1\tx b z");
+
+    const bad = await run("multiedit", {
+      path: "multi.txt",
+      edits: [
+        { old_string: "x", new_string: "q" },
+        { old_string: "missing", new_string: "q" },
+      ],
+    });
+    expect(bad.ok).toBe(false);
+    expect((await run("read_file", { path: "multi.txt" })).output).toBe("1\tx b z");
+  });
+
+  test("webfetch returns a URL body", async () => {
+    const server = Bun.serve({
+      port: 0,
+      fetch: () => new Response("hello web", { headers: { "content-type": "text/plain" } }),
+    });
+    try {
+      const result = await run("webfetch", { url: `http://127.0.0.1:${server.port}/` });
+      expect(result.ok).toBe(true);
+      expect(result.output).toContain("HTTP 200");
+      expect(result.output).toContain("hello web");
+      const bad = await run("webfetch", { url: "ftp://example.com" });
+      expect(bad.ok).toBe(false);
+    } finally {
+      server.stop(true);
+    }
+  });
+});
