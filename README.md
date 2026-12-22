@@ -10,26 +10,6 @@ zelcode speaks the gateway's OpenAI-compatible protocol at
 tool loop (`bash`, file read/write/edit, glob, grep, web fetch, sub-agents) in
 your workspace.
 
-```
- zelcode                                        agnes-3.0-flash · build · mxyf0cd8
-
-                          \   |   /
-                         '.  .---.  .'
-                       --  .'     '.  --
-                          ;         ;
-                          ;         ;
-                       --  '.     .'  --
-                         '.  '---'  .'
-                           /   |   \
-                    ▒▒▒▒▒▒▒╗▒▒▒▒▒▒▒╗ ... zelcode wordmark ...
-                    ╚══▒▒▒╔╝▒▒╔════╝ ...
-
- ready                                                      ctx 1.3k · in 1.2k · out 56
- ╭────────────────────────────────────────────────────────────────────────────╮
- │ Ask zelcode to build something…  (Enter sends · Shift+Enter adds a line)   │
- ╰────────────────────────────────────────────────────────────────────────────╯
-```
-
 ## Contents
 
 1. [Features](#features)
