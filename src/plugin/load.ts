@@ -12,7 +12,6 @@ export type PluginNotice = (level: "info" | "error", message: string) => void;
 
 const cache = new Map<string, Promise<LoadedPlugin>>();
 
-/** A plugin shipped with zelcode itself, under `plugins/` in the repo. */
 export function builtinPluginPath(name: string): string {
   return resolve(import.meta.dir, "../../plugins", `${name}.ts`);
 }
@@ -37,7 +36,6 @@ function validate(value: unknown, path: string): ZelcodePlugin {
   return plugin;
 }
 
-/** Import one plugin module (cached per resolved path). */
 export function loadPlugin(path: string, baseDir: string): Promise<LoadedPlugin> {
   const resolved = resolve(baseDir, path);
   const existing = cache.get(resolved);
@@ -52,7 +50,6 @@ export function loadPlugin(path: string, baseDir: string): Promise<LoadedPlugin>
   return loading;
 }
 
-/** Load every configured plugin; a broken one is reported and skipped. */
 export async function loadPlugins(
   paths: string[],
   baseDir: string,
@@ -75,7 +72,6 @@ export async function loadPlugins(
   return loaded;
 }
 
-/** Register the tools plugins contribute; returns how many were added. */
 export function registerPluginTools(plugins: LoadedPlugin[]): number {
   let count = 0;
   for (const { plugin } of plugins) {

@@ -12,7 +12,6 @@ import {
   type ToolResult,
 } from "./tools.ts";
 
-/** The part of the ZelAI client the loop needs; tests provide their own. */
 export interface ChatClient {
   streamChat(
     request: ChatRequest,
@@ -21,7 +20,6 @@ export interface ChatClient {
   ): Promise<StreamResult>;
 }
 
-/** Agent names are configurable; `plan` is the built-in read-only one. */
 export type AgentKind = string;
 
 export type AgentEvent =
@@ -52,21 +50,20 @@ export interface TurnOptions {
   onEvent: (event: AgentEvent) => void;
   signal?: AbortSignal;
   maxSteps?: number;
-  /** Primary agent running this turn (default `build`). */
+
   agent?: AgentKind;
-  /** Sub-agent nesting level; 0 is the top-level turn. */
+
   depth?: number;
-  /** Tool name -> enabled (the agent's `tools` config). */
+
   tools?: Record<string, boolean>;
-  /** Tool-family permissions (`ask`/`allow`/`deny`). */
+
   permission?: Record<string, PermissionAction>;
-  /** Summarize automatically when the context estimate passes `threshold`. */
+
   autoCompact?: { enabled: boolean; threshold: number };
-  /** Cheaper model for summaries; the main model when absent. */
+
   smallModel?: string;
 }
 
-/** A sub-agent may not spawn another one. */
 export const MAX_SUBAGENT_DEPTH = 1;
 
 export function systemPrompt(cwd: string, agent: AgentKind = "build"): string {
@@ -106,7 +103,6 @@ interface TaskArgs {
   subagent_type?: string;
 }
 
-/** Run the `task` tool as a nested turn with its own history. */
 async function runTask(rawArgs: string, options: TurnOptions): Promise<ToolResult> {
   const depth = options.depth ?? 0;
   if (depth >= MAX_SUBAGENT_DEPTH) {
@@ -150,13 +146,6 @@ async function runTask(rawArgs: string, options: TurnOptions): Promise<ToolResul
   return { ok: true, output: final || "(sub-agent finished without a message)" };
 }
 
-/**
- * Run one user turn to completion: stream the model, execute any tool calls,
- * feed their results back, and repeat until the model answers without tools.
- *
- * `history` is mutated in place with the user, assistant, and tool messages so
- * the caller keeps a single source of truth for the conversation.
- */
 export async function runTurn(
   history: ChatMessage[],
   input: string,
@@ -167,14 +156,12 @@ export async function runTurn(
   const mode = options.agent ?? "build";
 
   if (options.autoCompact?.enabled && approxTokens(history) >= options.autoCompact.threshold) {
-    // Before the new prompt is appended, so compaction never folds it away.
     try {
       const compacted = await compactMessages(client, options.smallModel ?? model, history, signal);
       if (compacted) {
         onEvent({ type: "compacted", before: compacted.before, after: compacted.after });
       }
     } catch {
-      // Best effort: the request still goes out.
     }
   }
   history.push({ role: "user", content: input });

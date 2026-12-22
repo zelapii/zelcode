@@ -19,40 +19,40 @@ export interface Config {
   model: string;
   cwd: string;
   theme: ThemeMode;
-  /** Show the welcome/onboarding flow before the terminal UI. */
+
   onboard: boolean;
-  /** MCP servers to connect at startup. */
+
   mcpServers: Record<string, McpConfig>;
-  /** Leader key for the `Ctrl+X`-style shortcut sequences. */
+
   leader: string;
-  /** Agent definitions layered over the built-in build/plan/general/explore. */
+
   agents: Record<string, AgentConfig>;
-  /** Global tool-family permissions. */
+
   permission: PermissionConfig;
-  /** Summarize automatically when the context estimate passes the threshold. */
+
   autoCompact: { enabled: boolean; threshold: number };
-  /** Cheaper model for summaries, provider prefix stripped. */
+
   smallModel?: string;
-  /** Model id -> display name from the gateway metadata. */
+
   modelLabels: Record<string, string>;
-  /** Whole-request timeout in milliseconds. */
+
   requestTimeout?: number;
-  /** Time to wait for response headers, in milliseconds. */
+
   headerTimeout?: number;
-  /** Plugin module paths to load. */
+
   plugins: string[];
   yolo: boolean;
   maxSteps: number;
   print: boolean;
-  /** `zelcode serve`: run the HTTP server instead of a frontend. */
+
   serve: boolean;
-  /** `zelcode update`: update this checkout. */
+
   update: boolean;
-  /** `zelcode update --check`: only report. */
+
   updateCheck: boolean;
-  /** `--update auto|off|check`: one-shot mode switch or check. */
+
   updateMode?: "auto" | "off" | "check";
-  /** Auto-update is enabled in zelcode.json (or by `--update auto`). */
+
   autoUpdate: boolean;
   host: string;
   port: number;
@@ -60,7 +60,6 @@ export interface Config {
   listModels: boolean;
 }
 
-/** `zelai/mistral-5-nano` -> `mistral-5-nano`: the gateway takes the bare id. */
 export function bareModelId(model: string): string {
   const slash = model.indexOf("/");
   return slash === -1 ? model : model.slice(slash + 1);

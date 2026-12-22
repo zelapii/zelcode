@@ -6,7 +6,6 @@ describe("matchesBinding", () => {
   test("matches modifiers exactly", () => {
     expect(matchesBinding({ name: "x", ctrl: true }, "ctrl+x")).toBe(true);
     expect(matchesBinding({ name: "x" }, "ctrl+x")).toBe(false);
-    // An unnamed modifier must be absent.
     expect(matchesBinding({ name: "x", ctrl: true, shift: true }, "ctrl+x")).toBe(false);
     expect(matchesBinding({ name: "x", ctrl: true, shift: true }, "ctrl+shift+x")).toBe(true);
   });

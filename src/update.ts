@@ -1,7 +1,6 @@
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 
-/** The checkout this build runs from (src/update.ts -> repo root). */
 export function projectRoot(): string {
   return resolve(import.meta.dir, "..");
 }
@@ -48,13 +47,12 @@ export interface UpdateInfo {
   kind: "git" | "none";
   branch?: string;
   dirty?: boolean;
-  /** Commits behind the upstream; undefined when there is no upstream. */
+
   behind?: number;
   current?: string;
   latest?: string;
 }
 
-/** Look at the checkout without changing it. */
 export async function checkForUpdate(root: string = projectRoot()): Promise<UpdateInfo> {
   const inside = await run(["git", "rev-parse", "--is-inside-work-tree"], root);
   if (inside.code !== 0 || inside.stdout !== "true") return { kind: "none" };
@@ -83,10 +81,6 @@ export interface UpdateResult {
   message: string;
 }
 
-/**
- * Update this checkout from its git upstream (`--ff-only`) and refresh
- * dependencies. With `checkOnly`, report what would happen instead.
- */
 export async function update(
   checkOnly = false,
   root: string = projectRoot(),

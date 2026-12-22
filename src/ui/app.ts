@@ -46,29 +46,29 @@ interface SlashCommand {
 interface DialogItem {
   label: string;
   description?: string;
-  /** Section header shown above the item when the dialog groups them. */
+
   category?: string;
   value: string;
 }
 
 interface DialogState {
-  /** `slash` is driven by the composer text; `dialog` captures its own search. */
+
   kind: "slash" | "dialog";
   title: string;
   items: DialogItem[];
   index: number;
   query: string;
-  /** Shown before `query` in the header (e.g. `@`) without affecting filtering. */
+
   queryPrefix?: string;
-  /** Render `category` headers between item groups (command palette). */
+
   grouped?: boolean;
-  /** Footer hint override. */
+
   hints?: string;
   onSelect: (item: DialogItem) => void;
   onDelete?: (item: DialogItem) => void;
-  /** Rebuild `items` when the search query changes (find in session). */
+
   onQueryChange?: (query: string, state: DialogState) => void;
-  /** Called for the item under the cursor as it moves (live jump). */
+
   onHighlight?: (item: DialogItem | undefined) => void;
 }
 
@@ -165,10 +165,10 @@ export async function runTui(config: Config): Promise<void> {
   let sidebarOpen = false;
   let sidebarIndex = 0;
   let modelCache: ModelInfo[] = [];
-  /** Snapshots before each user turn, for undo/redo. */
+
   const undoStack: ChatMessage[][] = [];
   const redoStack: ChatMessage[][] = [];
-  /** Rendered transcript rows a find can jump to. */
+
   const findable: { el: Renderable; text: string }[] = [];
   const mcpConnections: McpConnection[] = [];
   let closeMcp: (() => void) | null = null;
@@ -197,10 +197,7 @@ export async function runTui(config: Config): Promise<void> {
   let watermark: BoxRenderable | null = null;
   let watermarkPainter: { apply: () => void } | null = null;
 
-  // ---- layout -----------------------------------------------------------
 
-  // One full-screen surface in the final palette: the renderer's own
-  // background was fixed at creation, before onboarding could change the theme.
   const screen = new BoxRenderable(renderer, {
     flexDirection: "column",
     flexGrow: 1,
@@ -318,7 +315,6 @@ export async function runTui(config: Config): Promise<void> {
   screen.add(composer);
   screen.add(sidebar);
 
-  // ---- transcript -------------------------------------------------------
 
   const setStatus = (text: string, role: ColorRole = "mutedStrong"): void => {
     statusRole = role;
@@ -335,13 +331,8 @@ export async function runTui(config: Config): Promise<void> {
     marginBottom?: number;
   }
 
-  // ---- watermark --------------------------------------------------------
 
-  /**
-   * The dim logo behind the chat: shade glyphs in a near-background color,
-   * painted under a transparent transcript, so it shows through wherever no
-   * message covers it - a terminal stand-in for a blurred, translucent layer.
-   */
+
   const showWatermark = (): void => {
     if (watermark) return;
     const box = new BoxRenderable(renderer, {
@@ -391,13 +382,13 @@ export async function runTui(config: Config): Promise<void> {
     watermarkPainter = painter;
   };
 
-  /** The watermark belongs to an empty, idle chat (and never under the sidebar). */
+
   const syncWatermark = (): void => {
     if (!watermark) return;
     watermark.visible = !sidebarOpen && !busy && history.length <= 1;
   };
 
-  /** One flat transcript line, indented to the message gutter. */
+
   const addLine = (content: string, style: LineStyle): TextRenderable => {
     const el = new TextRenderable(renderer, {
       content,
@@ -419,7 +410,7 @@ export async function runTui(config: Config): Promise<void> {
     return el;
   };
 
-  /** The one block in the transcript: the user's message with the agent's rule. */
+
   const addUserMessage = (text: string): void => {
     const borderRole: ColorRole = agent === "plan" ? "warning" : "accent";
     const box = new BoxRenderable(renderer, {
@@ -449,7 +440,7 @@ export async function runTui(config: Config): Promise<void> {
     });
   };
 
-  /** A two-tone label/value row, indented to the message gutter. */
+
   const addRow = (label: string, value: string, role: ColorRole = "textSecondary"): void => {
     const row = new BoxRenderable(renderer, {
       flexDirection: "row",
@@ -510,7 +501,7 @@ export async function runTui(config: Config): Promise<void> {
     syncWatermark();
   };
 
-  /** The "Build · model · 12s" line under the finished answer. */
+
   const addTurnFooter = (): void => {
     if (!turnStartedAt) return;
     const label = `${titlecase(agent)} · ${modelLabel(model)} · ${formatDuration(
@@ -568,7 +559,6 @@ export async function runTui(config: Config): Promise<void> {
     }
   };
 
-  // ---- palette ----------------------------------------------------------
 
   const repaint = (): void => {
     screen.backgroundColor = theme.background;
@@ -594,7 +584,6 @@ export async function runTui(config: Config): Promise<void> {
     void updateZelcodeConfig({ theme: mode });
   };
 
-  // ---- sessions ---------------------------------------------------------
 
   const persist = async (force = false): Promise<void> => {
     if (!force && history.length <= 1) return;
@@ -645,7 +634,6 @@ export async function runTui(config: Config): Promise<void> {
     })();
   };
 
-  // ---- dialog -----------------------------------------------------------
 
   const filteredItems = (state: DialogState): DialogItem[] => {
     const query = state.query.trim().toLowerCase();
@@ -665,7 +653,6 @@ export async function runTui(config: Config): Promise<void> {
       return;
     }
     const items = filteredItems(dialog);
-    // The grouped palette uses the room the terminal has; pickers stay compact.
     const budget = dialog.grouped ? Math.max(6, renderer.height - 10) : MENU_ROWS;
     const start = Math.max(0, Math.min(dialog.index - budget + 1, items.length - budget));
     const visible = items.slice(start, start + budget);
@@ -715,8 +702,6 @@ export async function runTui(config: Config): Promise<void> {
     menuBox.add(
       new TextRenderable(renderer, { flexShrink: 0, content: hints, fg: theme.mutedStrong }),
     );
-    // Auto height: the rows can wrap, so a counted height would clip or
-    // squeeze them (Yoga shrinks overflowing children).
     menuBox.height = "auto";
     menuBox.visible = true;
   };
@@ -773,8 +758,6 @@ export async function runTui(config: Config): Promise<void> {
       if (dialog?.title === "commands") closeDialog();
       return;
     }
-    // An exactly typed command is what Enter should run, not the first prefix
-    // match (e.g. "/models" must not complete to "/model ").
     const exact = matches.findIndex((command) => command.name === token);
     dialog = {
       kind: "slash",
@@ -800,12 +783,11 @@ export async function runTui(config: Config): Promise<void> {
     renderDialog();
   };
 
-  // ---- @file completion --------------------------------------------------
 
   let workspaceFileCache: string[] | null = null;
   let fileMenuGeneration = 0;
 
-  /** Every workspace file, once per session, for `@` completion. */
+
   const workspaceFiles = async (): Promise<string[]> => {
     if (workspaceFileCache) return workspaceFileCache;
     const files: string[] = [];
@@ -831,7 +813,7 @@ export async function runTui(config: Config): Promise<void> {
     return files;
   };
 
-  /** Open the file menu for an `@partial` token right before the cursor. */
+
   const updateFileMenu = async (text: string): Promise<void> => {
     const generation = ++fileMenuGeneration;
     if (dialog?.kind === "dialog") return;
@@ -868,7 +850,6 @@ export async function runTui(config: Config): Promise<void> {
     });
   };
 
-  // ---- pickers ----------------------------------------------------------
 
   const selectModel = (id: string): void => {
     model = id;
@@ -1029,7 +1010,7 @@ export async function runTui(config: Config): Promise<void> {
     quit: "General",
   };
 
-  /** The command palette: every slash command, grouped and searchable. */
+
   const openPalette = (): void => {
     openDialog({
       kind: "dialog",
@@ -1072,7 +1053,6 @@ export async function runTui(config: Config): Promise<void> {
     addLine("", { role: "muted" });
   };
 
-  // ---- approval ---------------------------------------------------------
 
   const APPROVAL_OPTIONS = ["Allow once", "Always allow", "Deny"];
   let approvalIndex = 0;
@@ -1142,11 +1122,10 @@ export async function runTui(config: Config): Promise<void> {
       setStatus(`permission required · ${request.call.function.name}`, "warning");
     });
 
-  /** Ask once per tool, unless the user chose "always allow" this session. */
+
   const approver = async (request: ApprovalRequest): Promise<boolean> =>
     alwaysAllowed.has(request.call.function.name) ? true : askApproval(request);
 
-  // ---- agent events -----------------------------------------------------
 
   const noteUsage = (usage: Usage): void => {
     const prompt = usage.prompt_tokens ?? 0;
@@ -1224,12 +1203,10 @@ export async function runTui(config: Config): Promise<void> {
       try {
         handler(event);
       } catch {
-        // A plugin must not break the turn.
       }
     }
   };
 
-  // ---- turn -------------------------------------------------------------
 
   const submit = async (text: string): Promise<void> => {
     if (busy) {
@@ -1402,7 +1379,6 @@ export async function runTui(config: Config): Promise<void> {
     }
   };
 
-  // ---- lifecycle --------------------------------------------------------
 
   let shuttingDown = false;
   const shutdown = (): void => {
@@ -1424,7 +1400,7 @@ export async function runTui(config: Config): Promise<void> {
     key.sequence >= " " &&
     key.eventType === "press";
 
-  /** Step through the catalogue (F2 / Shift+F2), fetching it once if needed. */
+
   const cycleModel = async (delta: number): Promise<void> => {
     if (modelCache.length === 0) {
       try {
@@ -1450,7 +1426,6 @@ export async function runTui(config: Config): Promise<void> {
     addInfo("copied the last answer");
   };
 
-  // ---- session editing --------------------------------------------------
 
   const restoreHistory = (next: ChatMessage[]): void => {
     history = next;
@@ -1500,7 +1475,7 @@ export async function runTui(config: Config): Promise<void> {
     if (entry) transcript.scrollTo(entry.el.y);
   };
 
-  /** Search the rendered transcript; moving the cursor jumps to the match. */
+
   const openFind = (initial = ""): void => {
     const build = (query: string): DialogItem[] => {
       const q = query.trim().toLowerCase();
@@ -1535,7 +1510,7 @@ export async function runTui(config: Config): Promise<void> {
     });
   };
 
-  /** Replace the conversation with a model-written summary of it. */
+
   const compactHistory = async (): Promise<void> => {
     if (busy) {
       addInfo("wait for the current turn to finish");
@@ -1644,7 +1619,7 @@ export async function runTui(config: Config): Promise<void> {
     })();
   };
 
-  /** Render the workspace's unstaged git diff with per-line colors. */
+
   const showDiff = async (): Promise<void> => {
     const proc = Bun.spawn(["git", "-C", config.cwd, "diff", "--no-color"], {
       stdout: "pipe",
@@ -1702,7 +1677,6 @@ export async function runTui(config: Config): Promise<void> {
     })();
   };
 
-  // ---- sidebar ----------------------------------------------------------
 
   interface SidebarItem {
     label: string;
@@ -1762,7 +1736,6 @@ export async function runTui(config: Config): Promise<void> {
     sidebarOpen = true;
     sidebarIndex = 0;
     prompt.blur();
-    // The watermark would peek out half-covered beside the panel.
     syncWatermark();
     renderSidebar();
   };
@@ -1804,7 +1777,7 @@ export async function runTui(config: Config): Promise<void> {
     q: shutdown,
   };
 
-  /** Does `key` match the configured leader, e.g. "ctrl+x"? */
+
   const matchesLeader = (key: KeyEvent): boolean => {
     const parts = config.leader.toLowerCase().split("+");
     const name = parts.at(-1);
@@ -1816,7 +1789,6 @@ export async function runTui(config: Config): Promise<void> {
   };
 
   const onKey = (key: KeyEvent): void => {
-    // Ctrl+C always works, whatever overlay is open.
     if (key.ctrl && key.name === "c") {
       key.preventDefault();
       if (busy) {
@@ -1869,7 +1841,6 @@ export async function runTui(config: Config): Promise<void> {
       }
       return;
     }
-    // Ctrl+X is the leader: the next key names an action.
     if (leaderPending) {
       leaderPending = false;
       key.preventDefault();
@@ -1922,7 +1893,6 @@ export async function runTui(config: Config): Promise<void> {
         return;
       }
     }
-    // Composer history: ↑ from an empty draft, ↓ walks forward again.
     if (key.name === "up" && prompt.historyUp()) {
       key.preventDefault();
       return;
@@ -1931,7 +1901,6 @@ export async function runTui(config: Config): Promise<void> {
       key.preventDefault();
       return;
     }
-    // Single-key actions with their default bindings.
     if (key.ctrl && key.name === "p") {
       key.preventDefault();
       openPalette();
@@ -1992,12 +1961,10 @@ export async function runTui(config: Config): Promise<void> {
   }
 
   {
-    // The logo plugin is mandatory and loads last, so user art overrides it.
     const plugins = await loadPlugins(
       [...config.plugins, builtinPluginPath("zelcode")],
       zelcodeHome(),
       (level, message) => {
-        // A successful load stays quiet; only failures need a line in the chat.
         if (level === "error") addError(message);
       },
     );
@@ -2035,7 +2002,6 @@ export async function runTui(config: Config): Promise<void> {
   }
 
   if (config.autoUpdate) {
-    // Off the critical path: the chat is usable while the checkout updates.
     void (async () => {
       const result = await update(false);
       if (result.updated) {
@@ -2053,6 +2019,5 @@ export async function runTui(config: Config): Promise<void> {
   syncWatermark();
   prompt.focus();
   await new Promise<void>(() => {
-    // The renderer keeps the process alive; shutdown() exits it.
   });
 }

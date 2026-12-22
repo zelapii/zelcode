@@ -4,17 +4,15 @@ import { dirname, join, resolve } from "node:path";
 
 export type ThemeMode = "dark" | "light";
 
-/** A local (stdio) MCP server. */
 export interface McpLocalConfig {
   type?: "local";
   command: string[];
   environment?: Record<string, string>;
   enabled?: boolean;
-  /** Working directory for the spawned server (zelcode extension). */
+
   cwd?: string;
 }
 
-/** A remote MCP server. Accepted from config; not connected yet. */
 export interface McpRemoteConfig {
   type: "remote";
   url: string;
@@ -26,33 +24,30 @@ export type McpConfig = McpLocalConfig | McpRemoteConfig;
 
 export type PermissionAction = "ask" | "allow" | "deny";
 
-/** Tool-family permissions (`edit`, `bash`, `mcp`, ...). */
 export type PermissionConfig = Record<string, PermissionAction>;
 
-/** One agent definition. */
 export interface AgentConfig {
   description?: string;
   model?: string;
   prompt?: string;
-  /** Tool name -> enabled. */
+
   tools?: Record<string, boolean>;
   permission?: PermissionConfig;
-  /** `primary` is selectable in the UI, `subagent` only via the task tool. */
+
   mode?: "primary" | "subagent" | "all";
 }
 
 export interface UpdateConfig {
-  /** Check and apply updates at startup. */
+
   auto?: boolean;
 }
 
 export interface CompactionConfig {
   auto?: boolean;
-  /** Token estimate that triggers automatic compaction. */
+
   threshold?: number;
 }
 
-/** One model's metadata, as the gateway catalogue describes it. */
 export interface ModelMetadata {
   name?: string;
   id?: string;
@@ -63,33 +58,25 @@ export interface ModelMetadata {
   [key: string]: unknown;
 }
 
-/** One provider entry; ZelAI is `provider.zelai`. */
 export interface ProviderConfig {
   npm?: string;
   name?: string;
   options?: {
     baseURL?: string;
     apiKey?: string;
-    /** Whole-request timeout in milliseconds. */
+
     timeout?: number;
-    /** Time to wait for response headers before the first token. */
+
     headerTimeout?: number;
   };
   models?: Record<string, ModelMetadata>;
 }
 
-/**
- * `zelcode.json`, following the ZelAI client configuration schema published at
- * <https://zelapi.web.id/config.json>.
- *
- * Unknown keys are preserved on disk (they are simply carried through by the
- * loader) so a hand-written file is never silently trimmed.
- */
 export interface ZelcodeConfig {
   $schema?: string;
   theme?: string | { name?: string; mode?: "system" | "dark" | "light" };
   model?: string;
-  /** Cheaper model for summaries and small tasks, as `provider/model`. */
+
   small_model?: string;
   mcp?: Record<string, McpConfig>;
   keybinds?: Record<string, string>;
@@ -99,14 +86,13 @@ export interface ZelcodeConfig {
   agent?: Record<string, AgentConfig>;
   compaction?: CompactionConfig;
   update?: UpdateConfig;
-  /** Plugin module paths, resolved against `$ZELCODE_HOME` unless absolute. */
+
   plugin?: string[];
-  /** Shorthand for `compaction.auto`. */
+
   autocompact?: boolean;
   [key: string]: unknown;
 }
 
-/** One credential, as `auth.json` stores it. */
 export interface AuthEntry {
   type: "api";
   key: string;
@@ -116,13 +102,12 @@ export type AuthFile = Record<string, AuthEntry>;
 
 export interface LoadedConfig {
   path: string;
-  /** Whether a zelcode.json existed (a configured install). */
+
   exists: boolean;
   config: ZelcodeConfig;
   auth: AuthFile;
 }
 
-/** Normalized view of the files that `config.ts` consumes. */
 export interface RuntimeSettings {
   apiKey?: string;
   theme?: ThemeMode;
@@ -135,9 +120,9 @@ export interface RuntimeSettings {
   autoCompact?: { enabled: boolean; threshold: number };
   autoUpdate?: boolean;
   plugins?: string[];
-  /** Summary/small-task model, provider prefix already stripped. */
+
   smallModel?: string;
-  /** Model id -> human name from `provider.zelai.models`. */
+
   modelLabels?: Record<string, string>;
   requestTimeout?: number;
   headerTimeout?: number;
@@ -156,7 +141,6 @@ export function authPath(env: Record<string, string | undefined> = process.env):
   return join(zelcodeHome(env), "auth.json");
 }
 
-/** Pre-rename settings file, migrated on first load. */
 export function legacyConfigPath(env: Record<string, string | undefined> = process.env): string {
   return join(zelcodeHome(env), "config.json");
 }
@@ -165,7 +149,6 @@ export function isThemeMode(value: unknown): value is ThemeMode {
   return value === "dark" || value === "light";
 }
 
-/** Map legacy theme values (`"tokyonight"`, `{mode}`) onto ours. */
 export function normalizeTheme(value: ZelcodeConfig["theme"]): ThemeMode | undefined {
   if (!value) return undefined;
   if (typeof value === "string") {
@@ -198,7 +181,6 @@ export async function loadAuth(
   return auth && typeof auth === "object" ? auth : {};
 }
 
-/** Store the gateway key under the `zelapi` provider entry. */
 export async function saveApiKey(
   key: string,
   env: Record<string, string | undefined> = process.env,
@@ -215,7 +197,6 @@ interface LegacySettings {
   mcpServers?: Record<string, { command: string; args?: string[]; env?: Record<string, string>; cwd?: string }>;
 }
 
-/** Move `~/.zelcode/config.json` into zelcode.json + auth.json, once. */
 async function migrateLegacy(env: Record<string, string | undefined>): Promise<void> {
   const legacyPath = legacyConfigPath(env);
   const legacy = await readJson<LegacySettings>(legacyPath);
@@ -251,10 +232,6 @@ function mergeConfig(base: ZelcodeConfig, over: ZelcodeConfig): ZelcodeConfig {
   };
 }
 
-/**
- * Load the global `$ZELCODE_HOME/zelcode.json` plus, when `cwd` is given, the
- * project's `zelcode.json` on top of it, along with `auth.json`.
- */
 export async function loadZelcodeConfig(
   env: Record<string, string | undefined> = process.env,
   cwd?: string,
@@ -276,7 +253,6 @@ export async function loadZelcodeConfig(
   return { path: configPath(env), exists, config: merged, auth: await loadAuth(env) };
 }
 
-/** Merge `patch` into the global zelcode.json. */
 export async function updateZelcodeConfig(
   patch: Partial<ZelcodeConfig>,
   env: Record<string, string | undefined> = process.env,
@@ -287,7 +263,6 @@ export async function updateZelcodeConfig(
   return next;
 }
 
-/** Resolve `{env:VAR}` references the way the ZelAI schema suggests. */
 export function resolveEnvRef(
   value: string | undefined,
   env: Record<string, string | undefined> = process.env,
@@ -301,7 +276,6 @@ export function toRuntimeSettings(
   loaded: LoadedConfig,
   env: Record<string, string | undefined> = process.env,
 ): RuntimeSettings {
-  // `zelai` is the schema's provider id; `zelapi` is the older spelling.
   const provider = loaded.config.provider?.zelai ?? loaded.config.provider?.zelapi;
   const labels: Record<string, string> = {};
   for (const [id, meta] of Object.entries(provider?.models ?? {})) {

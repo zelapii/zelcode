@@ -1,4 +1,4 @@
-/** The parts of an OpenTUI key event a binding can match. */
+
 export interface KeyLike {
   name: string;
   ctrl?: boolean;
@@ -16,12 +16,6 @@ const ALIASES: Record<string, string> = {
 
 const normalize = (part: string): string => ALIASES[part] ?? part;
 
-/**
- * Does a key event match a binding such as `ctrl+x`, `shift+tab`, or `f2`?
- *
- * Modifiers not named in the binding must be absent, so `tab` does not match
- * Shift+Tab.
- */
 export function matchesBinding(key: KeyLike, binding: string): boolean {
   const parts = binding
     .toLowerCase()

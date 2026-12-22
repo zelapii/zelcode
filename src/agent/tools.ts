@@ -28,7 +28,6 @@ function clip(text: string, max = MAX_TOOL_OUTPUT): string {
   return `${text.slice(0, half)}\n…[${text.length - max} characters clipped]…\n${text.slice(-half)}`;
 }
 
-/** Resolve `path` against the workspace and refuse anything outside it. */
 function safePath(cwd: string, path: string): string {
   const root = resolve(cwd);
   const target = resolve(root, path);
@@ -272,7 +271,6 @@ const taskTool: Tool = {
       },
     },
   },
-  // The agent loop intercepts this call so it can run a nested turn.
   async execute() {
     return { ok: false, output: "the task tool can only run inside the agent loop" };
   },
@@ -289,7 +287,6 @@ const BUILTIN_TOOLS: Tool[] = [
 
 const dynamicTools: Tool[] = [];
 
-/** Add a tool discovered at runtime (MCP servers). */
 export function registerTool(tool: Tool): void {
   dynamicTools.push(tool);
 }
@@ -311,7 +308,6 @@ export function toolDefinitions(
     .map((tool) => tool.definition);
 }
 
-/** The permission family a tool belongs to (`edit`, `bash`, `mcp`, ...). */
 export function permissionCategory(name: string): string {
   if (name === "bash" || name === "powershell") return "bash";
   if (name === "write_file" || name === "edit_file" || name === "apply_patch") return "edit";
@@ -352,7 +348,6 @@ export async function executeTool(
   }
 }
 
-/** Short one-line rendering of a tool call for the UI. */
 export function describeCall(name: string, rawArgs: string): string {
   try {
     const args = JSON.parse(rawArgs) as Record<string, unknown>;
@@ -360,7 +355,6 @@ export function describeCall(name: string, rawArgs: string): string {
     if (name === "task" && typeof args.description === "string") return `task: ${args.description}`;
     if (typeof args.path === "string") return `${name} ${args.path}`;
   } catch {
-    // fall through
   }
   return name;
 }

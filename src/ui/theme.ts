@@ -1,12 +1,5 @@
 import type { ThemeMode } from "../settings.ts";
 
-/**
- * The zelapi design tokens, mapped onto a terminal.
- *
- * The web palette is dark and warm with a single orange accent; each mode
- * keeps the same role names, one hex per role, so a screen reads like the
- * site in both.
- */
 export interface Theme {
   background: string;
   surface: string;
@@ -49,9 +42,6 @@ const dark: Theme = {
   tool: "#ffcc66",
 };
 
-// The site has no light theme, so this keeps the same warm hue family and
-// roles and only flips the value polarity, darkening the accent for contrast
-// on paper.
 const light: Theme = {
   background: "#faf8f5",
   surface: "#f1ece6",
@@ -73,22 +63,16 @@ const light: Theme = {
   tool: "#a15c00",
 };
 
-/**
- * The active palette. It is a single mutable object so render code can keep
- * reading `theme.accent` while `setTheme` swaps the values in place.
- */
 export const theme: Theme = { ...dark };
 
 let currentMode: ThemeMode = "dark";
 let overrides: Partial<Record<ThemeMode, Partial<Theme>>> = {};
 
-/** Switch palettes, re-applying any plugin overrides for that mode. */
 export function setTheme(mode: ThemeMode): void {
   currentMode = mode;
   Object.assign(theme, palette(mode), overrides[mode] ?? {});
 }
 
-/** Plugin palette overrides, merged over the built-in tokens per mode. */
 export function setThemeOverrides(
   next: Partial<Record<ThemeMode, Partial<Theme>>> = {},
 ): void {

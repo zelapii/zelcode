@@ -1,4 +1,4 @@
-/** A minimal MCP server over stdio, used by the MCP client tests. */
+
 
 const send = (message: unknown) => {
   process.stdout.write(`${JSON.stringify(message)}\n`);

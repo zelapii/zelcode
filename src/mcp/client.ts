@@ -2,7 +2,6 @@ import type { Subprocess } from "bun";
 import { SseParser } from "../api/sse.ts";
 import type { ToolResult } from "../agent/tools.ts";
 
-/** What the client needs to spawn one server. */
 export interface McpSpawnConfig {
   command: string;
   args?: string[];
@@ -33,13 +32,6 @@ interface JsonRpcMessage {
 const PROTOCOL_VERSION = "2025-06-18";
 const CLIENT_INFO = { name: "zelcode", version: "0.1.0" };
 
-/**
- * A Model Context Protocol server spoken to over stdio: newline-delimited
- * JSON-RPC 2.0 on the child's stdin/stdout.
- *
- * Only the client side is implemented (initialize, tools/list, tools/call);
- * server requests are answered with "method not found".
- */
 export class McpClient {
   readonly name: string;
   private readonly proc: Subprocess<"pipe", "pipe", "pipe">;
@@ -56,7 +48,7 @@ export class McpClient {
     void this.drainStderr();
   }
 
-  /** Spawn the server and complete the initialize handshake. */
+
   static async connect(
     name: string,
     config: McpSpawnConfig,
@@ -89,7 +81,7 @@ export class McpClient {
     }
   }
 
-  /** Last few KB of the server's stderr, for diagnostics. */
+
   get stderr(): string {
     return this.stderrTail;
   }
@@ -111,7 +103,6 @@ export class McpClient {
         }
       }
     } catch {
-      // The process went away; pending requests are rejected below.
     } finally {
       reader.releaseLock();
     }
@@ -129,7 +120,6 @@ export class McpClient {
         this.stderrTail = (this.stderrTail + decoder.decode(value, { stream: true })).slice(-4000);
       }
     } catch {
-      // Nothing to report from a broken stderr.
     } finally {
       reader.releaseLock();
     }
@@ -223,13 +213,11 @@ export class McpClient {
     try {
       this.proc.stdin?.end();
     } catch {
-      // Already closed.
     }
     this.proc.kill();
   }
 }
 
-/** What the connector needs from either transport. */
 export interface McpToolClient {
   listTools(): Promise<McpTool[]>;
   callTool(name: string, args: Record<string, unknown>): Promise<ToolResult>;
@@ -242,10 +230,6 @@ interface JsonRpcReply {
   error?: { message?: string };
 }
 
-/**
- * MCP over Streamable HTTP: JSON-RPC posted to one URL, answered with either
- * `application/json` or a `text/event-stream` carrying the response.
- */
 export class McpHttpClient implements McpToolClient {
   readonly name: string;
   private readonly url: string;

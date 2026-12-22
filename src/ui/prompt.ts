@@ -8,18 +8,12 @@ import type { Theme } from "./theme.ts";
 
 export interface PromptOptions {
   placeholder?: string;
-  /** Textarea rows; the box adds the border. */
+
   height?: number;
   onSubmit: (text: string) => void;
   onChange: (text: string) => void;
 }
 
-/**
- * The composer: a bordered multi-line text area that owns its prompt history.
- *
- * Plugins customize it through the `prompt` hook (placeholder, height); the
- * chat drives it with `text`, `setText`, `focus`, and the history methods.
- */
 export class Prompt {
   readonly container: BoxRenderable;
   readonly textarea: TextareaRenderable;
@@ -52,7 +46,6 @@ export class Prompt {
       focusedTextColor: theme.text,
       placeholderColor: theme.mutedStrong,
       cursorColor: theme.accent,
-      // Enter sends; Shift+Enter (and Ctrl+J) keep the newline.
       keyBindings: [
         { name: "return", action: "submit" },
         { name: "kpenter", action: "submit" },
@@ -111,7 +104,7 @@ export class Prompt {
     this.textarea.placeholder = text;
   }
 
-  /** Resize the textarea (and the box around it), clamped to a sane range. */
+
   setHeight(rows: number): void {
     const height = Math.min(Math.max(1, Math.round(rows)), 10);
     this.textarea.height = height;
@@ -123,7 +116,7 @@ export class Prompt {
     this.historyIndex = -1;
   }
 
-  /** Recall an older prompt; true when the key was consumed. */
+
   historyUp(): boolean {
     if (this.history.length === 0) return false;
     if (this.text() !== "" && this.historyIndex < 0) return false;
@@ -133,7 +126,7 @@ export class Prompt {
     return true;
   }
 
-  /** Walk history forward, ending on an empty draft. */
+
   historyDown(): boolean {
     if (this.historyIndex < 0) return false;
     this.historyIndex++;
@@ -146,7 +139,7 @@ export class Prompt {
     return true;
   }
 
-  /** Re-apply the active palette. */
+
   repaint(theme: Theme): void {
     this.theme = theme;
     this.container.backgroundColor = theme.background;

@@ -15,17 +15,10 @@ export interface McpRuntime {
 
 export type McpNotice = (level: "info" | "error", message: string) => void;
 
-/** Model-facing tool name; OpenAI function names allow only `[a-zA-Z0-9_-]`. */
 export function mcpToolName(server: string, tool: string): string {
   return `${server}__${tool}`.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
 }
 
-/**
- * Connect every configured MCP server, register its tools with the agent, and
- * return a handle that closes them all.
- *
- * A server that fails to start is reported and skipped; the rest still load.
- */
 export async function connectMcpServers(
   servers: Record<string, McpConfig>,
   onNotice: McpNotice,

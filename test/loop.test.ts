@@ -11,7 +11,6 @@ function reply(partial: Partial<StreamResult>): StreamResult {
   return { content: "", reasoning: "", toolCalls: [], finishReason: "stop", ...partial };
 }
 
-/** A client that answers from a list of replies and records every request. */
 function scripted(replies: StreamResult[]): { client: ChatClient; requests: ChatRequest[] } {
   const requests: ChatRequest[] = [];
   const client: ChatClient = {

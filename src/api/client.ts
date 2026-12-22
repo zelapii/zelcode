@@ -9,15 +9,14 @@ import {
   type Usage,
 } from "./types.ts";
 
-/** Any non-empty value works for keyless models, per the gateway docs. */
 const PLACEHOLDER_KEY = "zelapi";
 
 export interface ClientOptions {
   baseUrl: string;
   apiKey?: string;
-  /** Whole-request timeout in milliseconds (`provider.zelai.options.timeout`). */
+
   timeoutMs?: number;
-  /** Time to wait for response headers (`headerTimeout`). */
+
   headerTimeoutMs?: number;
 }
 
@@ -35,11 +34,6 @@ export interface StreamResult {
   usage?: Usage;
 }
 
-/**
- * Minimal client for the ZelAI gateway, an OpenAI-compatible API rooted at
- * `/v1` (see https://zelapi.web.id/docs): `GET /models`, `POST /chat/completions`,
- * `POST /responses`, `POST /messages`.
- */
 export class ZelClient {
   readonly baseUrl: string;
   apiKey?: string;
@@ -53,11 +47,7 @@ export class ZelClient {
     this.headerTimeoutMs = options.headerTimeoutMs;
   }
 
-  /**
-   * Combine the caller's signal with the configured timeouts.
-   *
-   * `headersArrived` stops the header timer; `done` clears everything.
-   */
+
   private guard(signal?: AbortSignal): {
     signal: AbortSignal;
     headersArrived: () => void;
@@ -127,7 +117,7 @@ export class ZelClient {
     return new ApiError(message, response.status, body);
   }
 
-  /** List the models the gateway serves (`GET /v1/models`). */
+
   async listModels(signal?: AbortSignal): Promise<ModelInfo[]> {
     const guard = this.guard(signal);
     try {
@@ -151,12 +141,7 @@ export class ZelClient {
     }
   }
 
-  /**
-   * Stream one chat completion (`POST /v1/chat/completions`, `stream: true`).
-   *
-   * Deltas are forwarded to `callbacks` while the aggregated assistant message
-   * is returned once the stream ends.
-   */
+
   async streamChat(
     request: ChatRequest,
     callbacks: StreamCallbacks = {},

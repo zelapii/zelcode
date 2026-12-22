@@ -18,9 +18,7 @@ describe("agent catalog", () => {
       prompt: "BUILD PROMPT",
       mode: "subagent",
     });
-    // A new agent defaults to `all`, so it is selectable.
     expect(agentSpec(catalog, "reviewer")).toMatchObject({ mode: "all", description: "reviews diffs" });
-    // build became a subagent; general and explore are subagents by default.
     expect(primaryAgents(catalog).map((agent) => agent.name)).toEqual(["plan", "reviewer"]);
   });
 

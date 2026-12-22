@@ -4,13 +4,6 @@ export interface SseEvent {
   id?: string;
 }
 
-/**
- * Incremental parser for `text/event-stream` bodies.
- *
- * Feed raw text chunks as they arrive; complete events come back. A chunk may
- * end anywhere, including in the middle of a field or a multi-byte character,
- * so the tail is kept until the blank line that ends the event arrives.
- */
 export class SseParser {
   private buffer = "";
 
@@ -28,7 +21,7 @@ export class SseParser {
     return events;
   }
 
-  /** Flush a final event that was not followed by a blank line, if any. */
+
   end(): SseEvent[] {
     const rest = this.buffer;
     this.buffer = "";
@@ -65,7 +58,6 @@ function parseBlock(block: string): SseEvent | undefined {
   return { data: data.join("\n"), event, id };
 }
 
-/** Read an SSE body stream, calling `onEvent` for each event. */
 export async function readSse(
   body: ReadableStream<Uint8Array>,
   onEvent: (event: SseEvent) => void,

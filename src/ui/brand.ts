@@ -1,4 +1,4 @@
-/** The block-letter wordmark, shared by the welcome screen and onboarding. */
+
 export const LOGO = [
   " ███████╗███████╗██╗     ██████╗ ██████╗ ██████╗ ███████╗",
   " ╚══███╔╝██╔════╝██║    ██╔════╝██╔═══██╗██╔══██╗██╔════╝",
@@ -8,5 +8,4 @@ export const LOGO = [
   " ╚══════╝╚══════╝╚══════╝ ╚═════╝ ╚═════╝ ╚═════╝ ╚══════╝",
 ].join("\n");
 
-/** A one-line mark for narrow terminals. */
 export const LOGO_COMPACT = "▌ zelcode";

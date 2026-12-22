@@ -21,11 +21,6 @@ export interface OnboardingResult {
   theme: ThemeMode;
 }
 
-/**
- * The welcome flow shown on first launch: an API key (skippable for keyless
- * models) and the terminal palette. Resolves with the choices, or `null` when
- * the user backs out with Esc; the caller applies the theme either way.
- */
 export async function runOnboarding(
   renderer: CliRenderer,
   options: OnboardingOptions,

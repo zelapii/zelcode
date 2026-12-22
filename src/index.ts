@@ -93,7 +93,6 @@ async function headless(config: Config): Promise<void> {
   if (failed) process.exitCode = 1;
 }
 
-/** Apply a pending update at startup when `--update auto` is configured. */
 const autoUpdate = async (): Promise<void> => {
   if (!config.autoUpdate) return;
   const { update } = await import("./update.ts");

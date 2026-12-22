@@ -20,16 +20,6 @@ interface TurnBody {
   yolo?: boolean;
 }
 
-/**
- * `zelcode serve`: the agent over HTTP, for scripts and other frontends.
- *
- * Endpoints (all under `/api`, plus `/health`):
- * - `GET  /api/models` - the gateway catalogue
- * - `GET  /api/sessions`, `GET|DELETE /api/sessions/:id`
- * - `POST /api/turn` - run one turn (`stream: true` for SSE)
- *
- * Set `ZELCODE_SERVER_TOKEN` to require `Authorization: Bearer <token>`.
- */
 export async function runServer(config: Config): Promise<ReturnType<typeof Bun.serve>> {
   const client = new ZelClient({
     baseUrl: config.baseUrl,
@@ -107,7 +97,6 @@ export async function runServer(config: Config): Promise<ReturnType<typeof Bun.s
             try {
               controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
             } catch {
-              // The client went away; the turn still finishes and saves.
             }
           };
           send({ type: "start", session_id: session.id });
@@ -136,7 +125,6 @@ export async function runServer(config: Config): Promise<ReturnType<typeof Bun.s
                 controller.enqueue(encoder.encode("data: [DONE]\n\n"));
                 controller.close();
               } catch {
-                // Already closed.
               }
             }
           })();
@@ -181,7 +169,6 @@ export async function runServer(config: Config): Promise<ReturnType<typeof Bun.s
   const server = Bun.serve({
     hostname: config.host,
     port: config.port,
-    // Turns can take minutes; do not let an idle socket end them.
     idleTimeout: 0,
     async fetch(request) {
       const url = new URL(request.url);

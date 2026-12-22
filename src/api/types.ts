@@ -1,4 +1,4 @@
-/** OpenAI-compatible wire types used by the ZelAI gateway. */
+
 
 export type Role = "system" | "user" | "assistant" | "tool";
 
@@ -45,7 +45,6 @@ export interface Usage {
   prompt_tokens_details?: { cached_tokens?: number };
 }
 
-/** One parsed `chat.completion.chunk` relevant to the caller. */
 export interface ChatChunk {
   id?: string;
   model?: string;
