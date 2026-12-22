@@ -15,9 +15,10 @@ import type { ChatMessage, ModelInfo, Usage } from "../api/types.ts";
 import { runSubAgent, runTurn, type AgentEvent, type ApprovalRequest } from "../agent/loop.ts";
 import { agentCatalog, agentSpec, agentSystemPrompt, primaryAgents, type AgentSpec } from "../agent/agents.ts";
 import { compactMessages } from "../agent/compact.ts";
-import { describeCall } from "../agent/tools.ts";
-import type { Config } from "../config.ts";
+import { allTools, describeCall } from "../agent/tools.ts";
+import { APP_NAME, APP_VERSION, type Config } from "../config.ts";
 import {
+  configPath,
   saveApiKey,
   updateZelcodeConfig,
   zelcodeHome,
@@ -89,6 +90,7 @@ const SLASH_COMMANDS: SlashCommand[] = [
   { name: "rename", description: "name the current session", takesArg: true },
   { name: "theme", description: "select the terminal palette" },
   { name: "stats", description: "token usage and session details" },
+  { name: "debug", description: "diagnostics: versions, paths, tools, stats" },
   { name: "compact", description: "summarize the conversation to free context" },
   { name: "undo", description: "undo the last message" },
   { name: "redo", description: "redo the last undone message" },
@@ -181,6 +183,7 @@ export async function runTui(config: Config): Promise<void> {
   const findable: { el: Renderable; text: string }[] = [];
   const mcpConnections: McpConnection[] = [];
   let closeMcp: (() => void) | null = null;
+  const pluginNames: string[] = [];
   const pluginWatermarks: ((width: number) => string | undefined)[] = [];
   const pluginFrameSets: { frames: (width: number) => string[]; fps: number }[] = [];
   let watermarkFrames: string[] = [];
@@ -191,9 +194,11 @@ export async function runTui(config: Config): Promise<void> {
   const pluginEventHandlers: ((event: AgentEvent) => void)[] = [];
   let watermarkLogo: TextRenderable | null = null;
   let watermarkArt = "";
+  let watermarkScene = "";
   let watermarkBase: ColorRole = "border";
   let watermarkFrame = 0;
   let watermarkTimer: ReturnType<typeof setInterval> | null = null;
+  let watermarkClock: ReturnType<typeof setInterval> | null = null;
   const pluginCommands: SlashCommand[] = [];
   const pluginRunners = new Map<string, PluginCommand>();
 
@@ -269,6 +274,7 @@ export async function runTui(config: Config): Promise<void> {
 
   const menuBox = new BoxRenderable(renderer, {
     flexDirection: "column",
+    zIndex: 2,
     marginLeft: 1,
     marginRight: 1,
     paddingLeft: 1,
@@ -345,6 +351,93 @@ export async function runTui(config: Config): Promise<void> {
 
 
 
+  interface PickedArt {
+    art: string;
+    base: ColorRole;
+    frames: string[];
+    fps: number;
+  }
+
+  /** Re-evaluated whenever the clock may have moved the daypart. */
+  const pickWatermarkArt = (): PickedArt => {
+    let frames: string[] = [];
+    let fps = 4;
+    let custom: string | undefined;
+    for (const set of pluginFrameSets) {
+      const candidate = set.frames(renderer.width);
+      if (candidate.length > 0) {
+        frames = candidate;
+        fps = set.fps;
+        custom = candidate[0];
+        break;
+      }
+    }
+    if (!custom) {
+      for (const provider of pluginWatermarks) {
+        const art = provider(renderer.width);
+        if (art) {
+          custom = art;
+          break;
+        }
+      }
+    }
+    return {
+      art:
+        custom ??
+        (renderer.width >= 60
+          ? LOGO.split("\n")
+              .map((line) => line.replace(/█/g, "▒"))
+              .join("\n")
+          : "░ zelcode ░"),
+      base: custom ? "muted" : "border",
+      frames,
+      fps,
+    };
+  };
+
+  const paintWatermarkArt = (): void => {
+    if (!watermarkLogo) return;
+    watermarkLogo.clear();
+    watermarkLogo.add(parseArt(watermarkArt, watermarkBase, theme));
+  };
+
+  const startWatermarkAnimation = (): void => {
+    if (watermarkTimer) {
+      clearInterval(watermarkTimer);
+      watermarkTimer = null;
+    }
+    if (watermarkFrames.length <= 1) return;
+    watermarkFrame = 0;
+    watermarkTimer = setInterval(() => {
+      watermarkFrame = (watermarkFrame + 1) % watermarkFrames.length;
+      watermarkArt = watermarkFrames[watermarkFrame]!;
+      paintWatermarkArt();
+    }, Math.max(50, Math.round(1000 / watermarkFps)));
+    watermarkTimer.unref?.();
+  };
+
+  const applyWatermarkArt = (picked: PickedArt): void => {
+    watermarkScene = picked.art;
+    watermarkArt = picked.art;
+    watermarkBase = picked.base;
+    watermarkFrames = picked.frames;
+    watermarkFps = picked.fps;
+    if (watermarkLogo) {
+      watermarkLogo.fg = theme[watermarkBase];
+      watermarkLogo.attributes =
+        picked.base === "border" ? TextAttributes.DIM : TextAttributes.NONE;
+    }
+    paintWatermarkArt();
+    startWatermarkAnimation();
+  };
+
+  /** Follow the clock: swap the scene when the daypart changes. */
+  const refreshWatermark = (): void => {
+    if (!watermark) return;
+    const picked = pickWatermarkArt();
+    if (picked.art !== watermarkScene) applyWatermarkArt(picked);
+  };
+
   const showWatermark = (): void => {
     if (watermark) return;
     const box = new BoxRenderable(renderer, {
@@ -358,68 +451,29 @@ export async function runTui(config: Config): Promise<void> {
       alignItems: "center",
       justifyContent: "center",
     });
-    // The first plugin that has something to say for this moment wins: the
-    // sky plugins return art only during their own part of the day.
-    let custom: string | undefined;
-    for (const set of pluginFrameSets) {
-      const frames = set.frames(renderer.width);
-      if (frames.length > 0) {
-        watermarkFrames = frames;
-        watermarkFps = set.fps;
-        custom = frames[0];
-        break;
-      }
-    }
-    if (!custom) {
-      for (const provider of pluginWatermarks) {
-        const art = provider(renderer.width);
-        if (art) {
-          custom = art;
-          break;
-        }
-      }
-    }
-    watermarkBase = custom ? "muted" : "border";
-    watermarkArt =
-      custom ??
-      (renderer.width >= 60
-        ? LOGO.split("\n")
-            .map((line) => line.replace(/█/g, "▒"))
-            .join("\n")
-        : "░ zelcode ░");
     const logo = new TextRenderable(renderer, {
       content: "",
-      fg: theme[watermarkBase],
-      attributes: custom ? TextAttributes.NONE : TextAttributes.DIM,
+      fg: theme.border,
+      attributes: TextAttributes.DIM,
       wrapMode: "none",
       flexShrink: 0,
     });
-    const paintArt = (): void => {
-      logo.clear();
-      logo.add(parseArt(watermarkArt, watermarkBase, theme));
-    };
-    paintArt();
     box.add(logo);
     screen.add(box);
     watermark = box;
     watermarkLogo = logo;
-    if (watermarkFrames.length > 1) {
-      watermarkTimer = setInterval(() => {
-        if (!watermarkLogo) return;
-        watermarkFrame = (watermarkFrame + 1) % watermarkFrames.length;
-        watermarkArt = watermarkFrames[watermarkFrame]!;
-        paintArt();
-      }, Math.max(50, Math.round(1000 / watermarkFps)));
-      watermarkTimer.unref?.();
-    }
+    applyWatermarkArt(pickWatermarkArt());
     const painter = {
       apply: () => {
-        logo.fg = theme[watermarkBase];
-        paintArt();
+        if (!watermarkLogo) return;
+        watermarkLogo.fg = theme[watermarkBase];
+        paintWatermarkArt();
       },
     };
     painters.push(painter);
     watermarkPainter = painter;
+    watermarkClock = setInterval(refreshWatermark, 60_000);
+    watermarkClock.unref?.();
   };
 
 
@@ -1059,6 +1113,7 @@ export async function runTui(config: Config): Promise<void> {
     rename: "Session",
     theme: "Appearance",
     stats: "Usage",
+    debug: "General",
     compact: "Usage",
     undo: "Session",
     redo: "Session",
@@ -1094,6 +1149,107 @@ export async function runTui(config: Config): Promise<void> {
       query: "",
       onSelect: (item) => {
         void runCommand(item.value, "");
+      },
+    });
+  };
+
+  const openDebug = (): void => {
+    const rows: DialogItem[] = [
+      {
+        label: "version",
+        description: `${APP_NAME} ${APP_VERSION}`,
+        value: `${APP_NAME} ${APP_VERSION}`,
+        category: "app",
+      },
+      {
+        label: "runtime",
+        description: `bun ${Bun.version} · ${process.platform} ${process.arch}`,
+        value: `bun ${Bun.version}`,
+        category: "app",
+      },
+      {
+        label: "model",
+        description: `${modelLabel(model)}${modelLabel(model) === model ? "" : ` (${model})`}`,
+        value: model,
+        category: "session",
+      },
+      { label: "agent", description: agent, value: agent, category: "session" },
+      {
+        label: "session",
+        description: `${sessionLabel()} · ${session.id}`,
+        value: session.id,
+        category: "session",
+      },
+      {
+        label: "messages",
+        description: `${history.length}`,
+        value: String(history.length),
+        category: "session",
+      },
+      {
+        label: "workspace",
+        description: config.cwd,
+        value: config.cwd,
+        category: "session",
+      },
+      {
+        label: "gateway",
+        description: config.baseUrl,
+        value: config.baseUrl,
+        category: "connection",
+      },
+      { label: "config", description: configPath(), value: configPath(), category: "connection" },
+      {
+        label: "auth",
+        description: client.apiKey ? "api key set" : "no api key",
+        value: client.apiKey ? "set" : "none",
+        category: "connection",
+      },
+      {
+        label: "terminal",
+        description: `${renderer.width}×${renderer.height}`,
+        value: `${renderer.width}x${renderer.height}`,
+        category: "runtime",
+      },
+      {
+        label: "tools",
+        description: `${allTools().length} registered`,
+        value: allTools()
+          .map((tool) => tool.name)
+          .join(", "),
+        category: "runtime",
+      },
+      {
+        label: "mcp",
+        description: mcpConnections.length
+          ? mcpConnections.map((server) => `${server.name} (${server.tools.length})`).join(", ")
+          : "none",
+        value: mcpConnections.map((server) => server.name).join(",") || "none",
+        category: "runtime",
+      },
+      {
+        label: "plugins",
+        description: pluginNames.join(", ") || "none",
+        value: pluginNames.join(",") || "none",
+        category: "runtime",
+      },
+      {
+        label: "stats",
+        description: `ctx ${formatTokens(stats.context)} · in ${formatTokens(stats.input)} · out ${formatTokens(stats.output)} · cached ${formatTokens(stats.cached)}`,
+        value: JSON.stringify(stats),
+        category: "usage",
+      },
+    ];
+    openDialog({
+      kind: "dialog",
+      title: "Debug",
+      grouped: true,
+      items: rows,
+      index: 0,
+      query: "",
+      onSelect: (item) => {
+        renderer.copyToClipboardOSC52(item.value);
+        addInfo(`copied ${item.label}: ${item.value}`);
       },
     });
   };
@@ -1357,6 +1513,9 @@ export async function runTui(config: Config): Promise<void> {
       case "stats":
         showStats();
         break;
+      case "debug":
+        openDebug();
+        break;
       case "compact":
         await compactHistory();
         break;
@@ -1512,6 +1671,7 @@ export async function runTui(config: Config): Promise<void> {
     shuttingDown = true;
     aborter?.abort();
     if (watermarkTimer) clearInterval(watermarkTimer);
+    if (watermarkClock) clearInterval(watermarkClock);
     closeMcp?.();
     void persist().finally(() => {
       renderer.destroy();
@@ -2181,6 +2341,7 @@ export async function runTui(config: Config): Promise<void> {
     const promptCustom: { placeholder?: string; height?: number } = {};
     const themeOverrides: { dark?: Partial<Theme>; light?: Partial<Theme> } = {};
     for (const { plugin } of plugins) {
+      pluginNames.push(plugin.name);
       if (plugin.theme) {
         themeOverrides.dark = { ...themeOverrides.dark, ...plugin.theme.dark };
         themeOverrides.light = { ...themeOverrides.light, ...plugin.theme.light };

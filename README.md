@@ -460,6 +460,7 @@ Typing `/` opens the command menu above the prompt box; `↑`/`↓` move, `Tab` 
 | `/rename <name>` | name the current session |
 | `/theme` | select the terminal palette |
 | `/stats` | token usage and session details |
+| `/debug` | diagnostics: versions, paths, tools, plugins, stats (Enter copies a row) |
 | `/compact` | summarize the conversation to free context |
 | `/undo` / `/redo` | undo / redo the last message |
 | `/find` | find in the session transcript |

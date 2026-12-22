@@ -49,6 +49,7 @@ export interface UpdateInfo {
   dirty?: boolean;
 
   behind?: number;
+  hasUpstream?: boolean;
   current?: string;
   latest?: string;
 }
@@ -68,7 +69,7 @@ export async function checkForUpdate(root: string = projectRoot()): Promise<Upda
   const fetched = await run(["git", "fetch", "--quiet"], root);
   const current = (await run(["git", "rev-parse", "--short", "HEAD"], root)).stdout;
   if (fetched.code !== 0) {
-    return { kind: "git", branch, dirty, current, behind: undefined };
+    return { kind: "git", branch, dirty, current, behind: undefined, hasUpstream: true };
   }
   const behind =
     Number((await run(["git", "rev-list", "--count", "HEAD..@{u}"], root)).stdout) || 0;
@@ -95,7 +96,9 @@ export async function update(
   if (info.behind === undefined) {
     return {
       updated: false,
-      message: `cannot reach the upstream of ${info.branch ?? "this branch"}; check the remote`,
+      message: info.hasUpstream
+        ? `cannot reach the upstream of ${info.branch ?? "this branch"}; check the remote`
+        : `branch ${info.branch ?? "this branch"} has no upstream; set one to enable updates`,
     };
   }
   if (info.behind === 0) {
