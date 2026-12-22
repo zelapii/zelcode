@@ -2,8 +2,10 @@ import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import {
   BoxRenderable,
+  MarkdownRenderable,
   RenderableEvents,
   ScrollBoxRenderable,
+  SyntaxStyle,
   TextAttributes,
   TextRenderable,
   createCliRenderer,
@@ -16,13 +18,14 @@ import { runSubAgent, runTurn, type AgentEvent, type ApprovalRequest } from "../
 import { agentCatalog, agentSpec, agentSystemPrompt, primaryAgents, type AgentSpec } from "../agent/agents.ts";
 import { compactMessages } from "../agent/compact.ts";
 import { allTools, describeCall } from "../agent/tools.ts";
-import { APP_NAME, APP_VERSION, type Config } from "../config.ts";
+import { APP_NAME, APP_VERSION, bareModelId, type Config } from "../config.ts";
 import {
   configPath,
   saveApiKey,
   updateZelcodeConfig,
   zelcodeHome,
   type AgentConfig,
+  type ProviderOptions,
   type ThemeMode,
 } from "../settings.ts";
 import { builtinPluginPath, loadPlugins, registerPluginTools } from "../plugin/load.ts";
@@ -166,6 +169,7 @@ export async function runTui(config: Config): Promise<void> {
   let history: ChatMessage[] = session.history;
   let stats: SessionStats = emptyStats();
   let model = config.model;
+  let provider = config.provider;
   let yolo = config.yolo;
   let busy = false;
   let aborter: AbortController | null = null;
@@ -175,7 +179,11 @@ export async function runTui(config: Config): Promise<void> {
   let retryPending = false;
   let sidebarOpen = false;
   let sidebarIndex = 0;
-  let modelCache: ModelInfo[] = [];
+  interface CatalogueEntry {
+    provider: string;
+    model: ModelInfo;
+  }
+  let modelCache: CatalogueEntry[] = [];
 
   const undoStack: ChatMessage[][] = [];
   const redoStack: ChatMessage[][] = [];
@@ -203,7 +211,7 @@ export async function runTui(config: Config): Promise<void> {
   const pluginRunners = new Map<string, PluginCommand>();
 
   const allCommands = (): SlashCommand[] => [...SLASH_COMMANDS, ...pluginCommands];
-  let streamEntry: TextRenderable | null = null;
+  let streamEntry: MarkdownRenderable | null = null;
   let reasoningEntry: TextRenderable | null = null;
   let streamText = "";
   let reasoningText = "";
@@ -223,12 +231,15 @@ export async function runTui(config: Config): Promise<void> {
   renderer.root.add(screen);
 
   const header = new BoxRenderable(renderer, {
-    height: 1,
+    height: 2,
     flexDirection: "row",
     justifyContent: "space-between",
     paddingLeft: 1,
     paddingRight: 1,
-    backgroundColor: theme.surfaceRaised,
+    border: ["bottom"],
+    borderColor: theme.borderMuted,
+    backgroundColor: theme.background,
+    flexShrink: 0,
   });
   const brand = new TextRenderable(renderer, {
     content: "zelcode",
@@ -252,6 +263,7 @@ export async function runTui(config: Config): Promise<void> {
     stickyStart: "bottom",
     zIndex: 1,
     backgroundColor: "transparent",
+    verticalScrollbarOptions: { visible: false },
   });
 
   const statusBar = new BoxRenderable(renderer, {
@@ -265,11 +277,16 @@ export async function runTui(config: Config): Promise<void> {
     content: "ready",
     fg: theme.mutedStrong,
   });
+  const modelText = new TextRenderable(renderer, {
+    content: "",
+    fg: theme.mutedStrong,
+  });
   const statsText = new TextRenderable(renderer, {
     content: "",
     fg: theme.mutedStrong,
   });
   statusBar.add(statusText);
+  statusBar.add(modelText);
   statusBar.add(statsText);
 
   const menuBox = new BoxRenderable(renderer, {
@@ -442,7 +459,7 @@ export async function runTui(config: Config): Promise<void> {
     if (watermark) return;
     const box = new BoxRenderable(renderer, {
       position: "absolute",
-      top: 1,
+      top: 2,
       bottom: 6,
       left: 0,
       right: 0,
@@ -504,6 +521,44 @@ export async function runTui(config: Config): Promise<void> {
     return el;
   };
 
+
+  /** Assistant prose is markdown: conceal the markers, style what survives. */
+  const buildMarkdownSyntax = (): SyntaxStyle =>
+    SyntaxStyle.fromStyles(
+      {
+        "markdown.text": { fg: theme.assistant },
+        "markdown.heading": { fg: theme.accent, bold: true },
+        "markdown.strong": { bold: true },
+        "markdown.emphasis": { italic: true },
+        "markdown.link": { fg: theme.accent, underline: true },
+        "markdown.link_text": { fg: theme.accent },
+        "markdown.code": { fg: theme.warning },
+        "markdown.block_quote": { fg: theme.muted },
+        "markdown.list_item": { fg: theme.accent },
+        "markdown.horizontal_rule": { fg: theme.mutedStrong },
+      },
+      renderer.nativeScene,
+    );
+
+  const addMarkdown = (content: string, streaming: boolean): MarkdownRenderable => {
+    const el = new MarkdownRenderable(renderer, {
+      content,
+      syntaxStyle: buildMarkdownSyntax(),
+      fg: theme.assistant,
+      paddingLeft: 3,
+      streaming,
+      flexShrink: 0,
+    });
+    transcript.add(el);
+    transcriptChildren.push(el);
+    painters.push({
+      apply: () => {
+        el.fg = theme.assistant;
+        el.syntaxStyle = buildMarkdownSyntax();
+      },
+    });
+    return el;
+  };
 
   const addUserMessage = (text: string): void => {
     const borderRole: ColorRole = agent === "plan" ? "warning" : "accent";
@@ -608,7 +663,7 @@ export async function runTui(config: Config): Promise<void> {
 
   const addTurnFooter = (): void => {
     if (!turnStartedAt) return;
-    const label = `${titlecase(agent)} · ${modelLabel(model)} · ${formatDuration(
+    const label = `${titlecase(agent)} · ${modelDisplay()} · ${formatDuration(
       Date.now() - turnStartedAt,
     )}`;
     turnStartedAt = 0;
@@ -618,6 +673,9 @@ export async function runTui(config: Config): Promise<void> {
   const sessionLabel = (): string => session.title || session.id.slice(0, 8);
 
   const modelLabel = (id: string): string => config.modelLabels[id] ?? id;
+
+  const modelDisplay = (): string =>
+    provider === "zelai" ? modelLabel(model) : `${provider}/${modelLabel(model)}`;
 
   const titlecase = (text: string): string => text.charAt(0).toUpperCase() + text.slice(1);
 
@@ -630,9 +688,8 @@ export async function runTui(config: Config): Promise<void> {
 
   const updateHeader = (): void => {
     const extra = pluginHeader?.(pluginCtx());
-    headerModel.content = [`${modelLabel(model)} · ${agent} · ${sessionLabel()}`, extra]
-      .filter(Boolean)
-      .join(" · ");
+    headerModel.content = [sessionLabel(), extra].filter(Boolean).join(" · ");
+    modelText.content = `${modelDisplay()} · ${agent}`;
   };
 
   const updateStatsText = (): void => {
@@ -648,7 +705,8 @@ export async function runTui(config: Config): Promise<void> {
         addUserMessage(message.content ?? "");
       } else if (message.role === "assistant") {
         if (message.content) {
-          addLine(message.content, { role: "assistant", paddingLeft: 3, marginBottom: 1 });
+          const el = addMarkdown(message.content, false);
+          findable.push({ el, text: message.content });
         }
         for (const call of message.tool_calls ?? []) {
           addLine(`${toolIcon(call.function.name)} ${describeCall(call.function.name, call.function.arguments)}`, {
@@ -666,7 +724,9 @@ export async function runTui(config: Config): Promise<void> {
 
   const repaint = (): void => {
     screen.backgroundColor = theme.background;
-    header.backgroundColor = theme.surfaceRaised;
+    header.backgroundColor = theme.background;
+    header.borderColor = theme.borderMuted;
+    modelText.fg = theme.mutedStrong;
     brand.fg = theme.accent;
     headerModel.fg = theme.muted;
     transcript.backgroundColor = "transparent";
@@ -956,43 +1016,113 @@ export async function runTui(config: Config): Promise<void> {
   };
 
 
-  const selectModel = (id: string): void => {
+  const providerOptions = (id: string): ProviderOptions =>
+    config.providers[id] ?? { baseURL: config.baseUrl, apiKey: config.apiKey };
+
+  const providerIds = (): string[] => {
+    const ids = Object.keys(config.providers);
+    return ids.length > 0 ? ids : [config.provider];
+  };
+
+  /** Point the client at one provider's endpoint and key. */
+  const applyProvider = (id: string): void => {
+    provider = id;
+    const options = providerOptions(id);
+    if (options.baseURL) client.baseUrl = options.baseURL.replace(/\/+$/, "");
+    client.apiKey = options.apiKey;
+  };
+
+  const selectModel = (providerId: string, id: string): void => {
     model = id;
     session.model = id;
+    applyProvider(providerId);
     updateHeader();
-    addInfo(`model → ${id}`);
-    void updateZelcodeConfig({ model: id });
+    addInfo(`model → ${providerId === "zelai" ? id : `${providerId}/${id}`}`);
+    void updateZelcodeConfig({ model: `${providerId}/${id}` });
+  };
+
+  /** `/model <id>` or `/model <provider>/<id>`. */
+  const selectModelArg = (argument: string): void => {
+    const slash = argument.indexOf("/");
+    const prefix = slash > 0 ? argument.slice(0, slash) : undefined;
+    if (prefix && config.providers[prefix]) selectModel(prefix, argument.slice(slash + 1));
+    else selectModel(provider, bareModelId(argument));
+  };
+
+  /** The catalogue of every configured provider, failures tolerated. */
+  const fetchCatalogue = async (): Promise<CatalogueEntry[]> => {
+    const results = await Promise.allSettled(
+      providerIds().map(async (id) => {
+        const options = providerOptions(id);
+        const catalogue = new ZelClient({
+          baseUrl: options.baseURL ?? config.baseUrl,
+          apiKey: options.apiKey,
+          timeoutMs: options.timeout,
+          headerTimeoutMs: options.headerTimeout,
+          // One dead provider must not stall the whole picker.
+          retries: 0,
+        });
+        const models = await catalogue.listModels();
+        return models.map((entry) => ({ provider: id, model: entry }));
+      }),
+    );
+    const entries = results.flatMap((result) => (result.status === "fulfilled" ? result.value : []));
+    if (entries.length === 0) {
+      const failure = results.find((result) => result.status === "rejected");
+      if (failure) throw (failure as PromiseRejectedResult).reason as Error;
+    }
+    return entries;
   };
 
   const openModelPicker = async (): Promise<void> => {
     setStatus("loading models…", "accent");
     try {
-      const models: ModelInfo[] = await client.listModels();
-      modelCache = models;
+      const entries = await fetchCatalogue();
+      modelCache = entries;
       setStatus("ready");
-      if (models.length === 0) {
+      if (entries.length === 0) {
         addInfo("the gateway returned no models");
         return;
       }
-      const sorted = [...models].sort(
-        (a, b) => Number(b.id === model) - Number(a.id === model) || a.id.localeCompare(b.id),
+      const multiProvider = providerIds().length > 1;
+      const sorted = [...entries].sort(
+        (a, b) =>
+          Number(b.provider === provider && b.model.id === model) -
+            Number(a.provider === provider && a.model.id === model) ||
+          a.provider.localeCompare(b.provider) ||
+          a.model.id.localeCompare(b.model.id),
       );
       openDialog({
         kind: "dialog",
         title: "Select model",
-        items: sorted.map((m) => ({
-          label: typeof m.name === "string" ? m.name : m.id,
-          description: [
-            m.name ? m.id : "",
-            modelTierLabel(m.id),
-            m.id === model ? "current" : "",
-            m.requires_api_key ? "key required" : "",
-          ].filter(Boolean).join(" · "),
-          value: m.id,
-        })),
+        grouped: multiProvider,
+        items: sorted.map((entry) => {
+          const id = entry.model.id;
+          const label =
+            config.modelLabels[id] ??
+            (typeof entry.model.name === "string" ? entry.model.name : id);
+          const current = entry.provider === provider && id === model;
+          return {
+            label,
+            description: [
+              config.modelLabels[id] ? id : "",
+              multiProvider ? entry.provider : "",
+              entry.provider === "zelai" ? modelTierLabel(id) : "",
+              current ? "current" : "",
+              entry.model.requires_api_key ? "key required" : "",
+            ]
+              .filter(Boolean)
+              .join(" · "),
+            category: entry.provider,
+            value: `${entry.provider}/${id}`,
+          };
+        }),
         index: 0,
         query: "",
-        onSelect: (item) => selectModel(item.value),
+        onSelect: (item) => {
+          const slash = item.value.indexOf("/");
+          selectModel(item.value.slice(0, slash), item.value.slice(slash + 1));
+        },
       });
     } catch (error) {
       setStatus("ready");
@@ -1173,6 +1303,7 @@ export async function runTui(config: Config): Promise<void> {
         value: model,
         category: "session",
       },
+      { label: "provider", description: provider, value: provider, category: "session" },
       { label: "agent", description: agent, value: agent, category: "session" },
       {
         label: "session",
@@ -1389,7 +1520,7 @@ export async function runTui(config: Config): Promise<void> {
           setStatus("working…", "accent");
         }
         if (!streamEntry) {
-          streamEntry = addLine("", { role: "assistant", paddingLeft: 3 });
+          streamEntry = addMarkdown("", true);
           streamText = "";
         }
         streamText += event.text;
@@ -1397,6 +1528,12 @@ export async function runTui(config: Config): Promise<void> {
         break;
       }
       case "assistant_done":
+        if (streamEntry) {
+          const entry = streamEntry;
+          entry.streaming = false;
+          entry.content = streamText;
+          if (streamText.trim()) findable.push({ el: entry, text: streamText });
+        }
         streamEntry = null;
         reasoningEntry = null;
         streamText = "";
@@ -1498,7 +1635,7 @@ export async function runTui(config: Config): Promise<void> {
         openPalette();
         break;
       case "model":
-        if (argument) selectModel(argument);
+        if (argument) selectModelArg(argument);
         else await openModelPicker();
         break;
       case "models":
@@ -1643,10 +1780,14 @@ export async function runTui(config: Config): Promise<void> {
       case "key":
         if (argument) {
           client.apiKey = argument;
-          void saveApiKey(argument);
-          addInfo("API key saved");
+          void saveApiKey(argument, process.env, provider);
+          addInfo(`API key saved for ${provider}`);
         } else {
-          addInfo(client.apiKey ? "an API key is set" : "no API key (keyless models use a placeholder)");
+          addInfo(
+            client.apiKey
+              ? `an API key is set for ${provider}`
+              : "no API key (keyless models use a placeholder)",
+          );
         }
         break;
       case "quit":
@@ -1690,16 +1831,19 @@ export async function runTui(config: Config): Promise<void> {
   const cycleModel = async (delta: number): Promise<void> => {
     if (modelCache.length === 0) {
       try {
-        modelCache = await client.listModels();
+        modelCache = await fetchCatalogue();
       } catch (error) {
         addError(`could not list models: ${(error as Error).message}`);
         return;
       }
     }
-    const ids = [...new Set(modelCache.map((m) => m.id))].sort();
-    if (ids.length === 0) return;
-    const current = ids.indexOf(model);
-    selectModel(ids[(current + delta + ids.length) % ids.length]!);
+    const entries = [...modelCache].sort(
+      (a, b) => a.provider.localeCompare(b.provider) || a.model.id.localeCompare(b.model.id),
+    );
+    if (entries.length === 0) return;
+    const current = entries.findIndex((e) => e.provider === provider && e.model.id === model);
+    const next = entries[(current + delta + entries.length) % entries.length]!;
+    selectModel(next.provider, next.model.id);
   };
 
   const copyLastAnswer = (): void => {

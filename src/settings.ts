@@ -108,8 +108,19 @@ export interface LoadedConfig {
   auth: AuthFile;
 }
 
+export interface ProviderOptions {
+  baseURL?: string;
+  apiKey?: string;
+  timeout?: number;
+  headerTimeout?: number;
+}
+
 export interface RuntimeSettings {
   apiKey?: string;
+  /** Provider the model belongs to (`zelai` when unprefixed). */
+  provider?: string;
+  /** Resolved options per configured provider id. */
+  providers?: Record<string, ProviderOptions>;
   theme?: ThemeMode;
   model?: string;
   baseUrl?: string;
@@ -184,8 +195,9 @@ export async function loadAuth(
 export async function saveApiKey(
   key: string,
   env: Record<string, string | undefined> = process.env,
+  provider: string = DEFAULT_PROVIDER,
 ): Promise<void> {
-  const auth = { ...(await loadAuth(env)), zelai: { type: "api" as const, key } };
+  const auth = { ...(await loadAuth(env)), [provider]: { type: "api" as const, key } };
   await writeJson(authPath(env), auth);
 }
 
@@ -272,27 +284,56 @@ export function resolveEnvRef(
   return match ? env[match[1]!] : value;
 }
 
+export const DEFAULT_PROVIDER = "zelai";
+
+/** `openai/gpt-5` -> `openai`; an unprefixed model belongs to `zelai`. */
+export function providerId(model: string | undefined): string {
+  if (!model) return DEFAULT_PROVIDER;
+  const slash = model.indexOf("/");
+  return slash === -1 ? DEFAULT_PROVIDER : model.slice(0, slash);
+}
+
 export function toRuntimeSettings(
   loaded: LoadedConfig,
   env: Record<string, string | undefined> = process.env,
 ): RuntimeSettings {
-  const provider = loaded.config.provider?.zelai ?? loaded.config.provider?.zelapi;
-  const labels: Record<string, string> = {};
-  for (const [id, meta] of Object.entries(provider?.models ?? {})) {
-    if (meta?.name) labels[meta.id ?? id] = meta.name;
+  const configured: Record<string, ProviderConfig> = { ...(loaded.config.provider ?? {}) };
+  if (!configured.zelai && configured.zelapi) configured.zelai = configured.zelapi;
+
+  const selected = providerId(loaded.config.model);
+  const providers: Record<string, ProviderOptions> = {};
+  for (const [id, provider] of Object.entries(configured)) {
+    providers[id] = {
+      baseURL: provider.options?.baseURL,
+      apiKey:
+        resolveEnvRef(provider.options?.apiKey, env) ??
+        loaded.auth[id]?.key ??
+        (id === DEFAULT_PROVIDER ? loaded.auth.zelapi?.key : undefined),
+      timeout: provider.options?.timeout,
+      headerTimeout: provider.options?.headerTimeout,
+    };
   }
+  const active = providers[selected] ?? providers[DEFAULT_PROVIDER] ?? {};
+
+  const labels: Record<string, string> = {};
+  for (const provider of Object.values(configured)) {
+    for (const [modelId, meta] of Object.entries(provider.models ?? {})) {
+      if (meta?.name) labels[meta.id ?? modelId] = meta.name;
+    }
+  }
+
   return {
     apiKey:
-      resolveEnvRef(provider?.options?.apiKey, env) ??
-      loaded.auth.zelai?.key ??
-      loaded.auth.zelapi?.key,
+      active.apiKey ?? loaded.auth[selected]?.key ?? loaded.auth.zelai?.key ?? loaded.auth.zelapi?.key,
+    provider: selected,
+    providers,
     theme: normalizeTheme(loaded.config.theme),
     model: loaded.config.model,
     smallModel: loaded.config.small_model,
     modelLabels: labels,
-    requestTimeout: provider?.options?.timeout,
-    headerTimeout: provider?.options?.headerTimeout,
-    baseUrl: provider?.options?.baseURL,
+    requestTimeout: active.timeout,
+    headerTimeout: active.headerTimeout,
+    baseUrl: active.baseURL,
     mcpServers: loaded.config.mcp,
     plugins: loaded.config.plugin,
     keybinds: loaded.config.keybinds,

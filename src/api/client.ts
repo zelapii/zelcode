@@ -41,7 +41,7 @@ export interface StreamResult {
 }
 
 export class ZelClient {
-  readonly baseUrl: string;
+  baseUrl: string;
   apiKey?: string;
   private readonly timeoutMs?: number;
   private readonly headerTimeoutMs?: number;

@@ -3,6 +3,7 @@ import {
   isThemeMode,
   type AgentConfig,
   type McpConfig,
+  type ProviderOptions,
   type PermissionConfig,
   type RuntimeSettings,
   type ThemeMode,
@@ -35,6 +36,10 @@ export interface Config {
   smallModel?: string;
 
   modelLabels: Record<string, string>;
+
+  provider: string;
+
+  providers: Record<string, ProviderOptions>;
 
   requestTimeout?: number;
 
@@ -92,6 +97,8 @@ export function parseArgs(
     autoCompact: settings.autoCompact ?? { enabled: false, threshold: 80_000 },
     smallModel: settings.smallModel ? bareModelId(settings.smallModel) : undefined,
     modelLabels: settings.modelLabels ?? {},
+    provider: settings.provider ?? "zelai",
+    providers: settings.providers ?? {},
     requestTimeout: settings.requestTimeout,
     headerTimeout: settings.headerTimeout,
     plugins: settings.plugins ?? [],

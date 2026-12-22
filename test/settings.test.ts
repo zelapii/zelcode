@@ -250,3 +250,34 @@ test("auto-update comes from zelcode.json and --update", async () => {
     await rm(home, { recursive: true, force: true });
   }
 });
+
+test("a provider-prefixed model selects that provider", () => {
+  const settings = toRuntimeSettings(
+    {
+      path: "/tmp/zelcode.json",
+      exists: true,
+      auth: { openai: { type: "api", key: "openai-key" } },
+      config: {
+        model: "openai/gpt-4o",
+        provider: {
+          zelai: { options: { baseURL: "https://zelapi.web.id/v1", apiKey: "zk" } },
+          openai: {
+            options: { baseURL: "https://api.openai.com/v1" },
+            models: { "gpt-4o": { name: "GPT-4o" } },
+          },
+        },
+      },
+    },
+    {},
+  );
+  expect(settings.provider).toBe("openai");
+  expect(settings.baseUrl).toBe("https://api.openai.com/v1");
+  expect(settings.apiKey).toBe("openai-key");
+  expect(settings.modelLabels).toEqual({ "gpt-4o": "GPT-4o" });
+  expect(settings.providers?.zelai?.baseURL).toBe("https://zelapi.web.id/v1");
+
+  const config = parseArgs([], {}, settings);
+  expect(config.provider).toBe("openai");
+  expect(config.model).toBe("gpt-4o");
+  expect(config.providers.openai?.baseURL).toBe("https://api.openai.com/v1");
+});

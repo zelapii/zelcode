@@ -60,6 +60,8 @@ your workspace.
 
 - **Multi-line TUI composer** with `@file` completion, prompt history, and
   Enter to send / Shift+Enter for a new line.
+- **Markdown-rendered assistant replies** (headings, bold, code spans, lists,
+  quotes) instead of raw `**` and backticks.
 - **Command palette and leader key** (`Ctrl+P`, `Ctrl+X …`) with searchable
   dialogs for models, agents, sessions and themes.
 - **Agent system**: built-in `build` and `plan` agents, plus any agents you
@@ -197,6 +199,9 @@ Precedence: **CLI flag → environment → project `zelcode.json` → global
       "models": {
         "mistral-5-nano": { "name": "Mistral 5 Nano" }
       }
+    },
+    "openai": {
+      "options": { "baseURL": "https://api.openai.com/v1", "apiKey": "{env:OPENAI_API_KEY}" }
     }
   },
   "permission": { "edit": "ask", "bash": "allow" },
@@ -227,7 +232,7 @@ Precedence: **CLI flag → environment → project `zelcode.json` → global
 | `theme` | Palette name or `{ name, mode }`; `mode` is `dark`, `light` or `system`. |
 | `model` | Default model, `provider/model` or a bare id (the prefix is stripped before calling the gateway). |
 | `small_model` | Cheaper model for summaries and compaction. |
-| `provider.zelai.options` | `baseURL`, `apiKey` (literal or `{env:VAR}`), `timeout` (whole request, ms), `headerTimeout` (ms to first headers). |
+| `provider.<id>.options` | `baseURL`, `apiKey` (literal or `{env:VAR}`), `timeout` (whole request, ms), `headerTimeout` (ms to first headers). Any OpenAI-compatible provider can be listed; `zelai` is the default. |
 | `provider.zelai.models` | Per-model metadata from `GET /v1/models`; `name` is used as the display name. |
 | `permission` | Tool-family permissions, see [Permissions](#permissions). |
 | `agent` | Agent definitions, see [Agents](#agents-and-sub-agents). |
@@ -244,10 +249,13 @@ Precedence: **CLI flag → environment → project `zelcode.json` → global
 
 The catalogue comes from `GET /v1/models`:
 
-- Models whose id starts with `agnes` are **free**; everything else is
-  **pay-as-you-go** (`payg`). `/models` and `--list-models` show the tier.
-- A model id may be written as `zelai/mistral-5-nano`; the provider prefix is
-  stripped before the request.
+- On the ZelAI gateway, models whose id starts with `agnes` are **free**;
+  everything else is **pay-as-you-go** (`payg`). `/models` and
+  `--list-models` show the tier (other providers have no tier).
+- A model id is `provider/model` (`zelai/mistral-5-nano`, `openai/gpt-4o`);
+  the provider selects that provider's `baseURL`/`apiKey` and the prefix is
+  stripped before the request. The picker groups models by provider and
+  tolerates providers that are unreachable.
 - `provider.zelai.models.<id>.name` gives a display name, used in the header,
   footer, stats and picker.
 - `F2` / `Shift+F2` cycles models; `/model` or `Ctrl+X m` opens the picker;
